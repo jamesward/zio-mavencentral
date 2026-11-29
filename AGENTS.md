@@ -16,10 +16,6 @@ Extract the Skills with `./sbta extractSkillsJars` (into `.kiro/skills/`) and re
 - For design, domain modeling, effects and testing strategy, follow `zen-of-james`.
 - For project and build conventions, follow `zen-of-projects`.
 
-## Exceptions to zen-of-projects
-
-- `dev.zio:zio-direct` has no stable release; keep it on its newest release (RC) as long as tests pass.
-
 ## Build, Test & Dev Workflow
 
 - Use the MCP server named `sbta` for sbt interactions. It is the stdio server `./sbta --mcp` (configured in

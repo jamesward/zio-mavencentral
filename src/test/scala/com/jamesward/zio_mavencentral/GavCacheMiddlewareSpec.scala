@@ -1,7 +1,6 @@
 package com.jamesward.zio_mavencentral
 
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.test.*
 
@@ -64,8 +63,7 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
       test("stamps stable validators + cache-control on a GAV asset response") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.cacheHeaders()
-        defer:
-          val r = ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/1.0/file.html"))).merge.run
+        ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/1.0/file.html"))).merge.map: r =>
           val etag = r.header(Header.ETag)
           val lm   = r.header(Header.LastModified)
           val cc   = r.header(Header.CacheControl)
@@ -81,8 +79,7 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
         val response = Response.text("hi").status(Status.Ok).addHeader(Header.ETag.Strong("orig"))
         val handler  = Handler.succeed(response)
         val withAspect = handler @@ GavCacheMiddleware.cacheHeaders()
-        defer:
-          val r = ZIO.scoped(withAspect.runZIO(req(Method.GET, "/groupId"))).merge.run
+        ZIO.scoped(withAspect.runZIO(req(Method.GET, "/groupId"))).merge.map: r =>
           assertTrue(
             r.header(Header.ETag).exists(_.renderedValue == "\"orig\""),
             r.header(Header.CacheControl).isEmpty,
@@ -91,8 +88,7 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
       test("leaves /latest paths untouched") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.cacheHeaders()
-        defer:
-          val r = ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/latest/file.html"))).merge.run
+        ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/latest/file.html"))).merge.map: r =>
           assertTrue(r.header(Header.CacheControl).isEmpty)
       },
     ),
@@ -101,10 +97,9 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
       test("returns 304 when If-None-Match is set on a GAV path") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.notModified()
-        defer:
-          val request = req(Method.GET, "/g/a/1.0/file.html")
-            .addHeader(Header.IfNoneMatch.Any)
-          val r = ZIO.scoped(withAspect.runZIO(request)).merge.run
+        val request = req(Method.GET, "/g/a/1.0/file.html")
+          .addHeader(Header.IfNoneMatch.Any)
+        ZIO.scoped(withAspect.runZIO(request)).merge.map: r =>
           assertTrue(
             r.status == Status.NotModified,
             r.header(Header.ETag).isDefined,
@@ -113,25 +108,22 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
       test("returns 304 when If-Modified-Since is set on a GAV path") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.notModified()
-        defer:
-          val request = req(Method.GET, "/g/a/1.0/file.html")
-            .addHeader(Header.IfModifiedSince(java.time.ZonedDateTime.now()))
-          val r = ZIO.scoped(withAspect.runZIO(request)).merge.run
-          assertTrue(r.status == Status.NotModified)
+        for
+          now <- ZIO.succeed(java.time.ZonedDateTime.now())
+          r   <- ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/1.0/file.html").addHeader(Header.IfModifiedSince(now)))).merge
+        yield assertTrue(r.status == Status.NotModified)
       },
       test("falls through to the handler when no validator is present") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.notModified()
-        defer:
-          val r = ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/1.0/file.html"))).merge.run
+        ZIO.scoped(withAspect.runZIO(req(Method.GET, "/g/a/1.0/file.html"))).merge.map: r =>
           assertTrue(r.status == Status.Ok)
       },
       test("falls through for /latest paths even with a validator") {
         val handler  = Handler.succeed(sampleResponse)
         val withAspect = handler @@ GavCacheMiddleware.notModified()
-        defer:
-          val request = req(Method.GET, "/g/a/latest/file.html").addHeader(Header.IfNoneMatch.Any)
-          val r = ZIO.scoped(withAspect.runZIO(request)).merge.run
+        val request = req(Method.GET, "/g/a/latest/file.html").addHeader(Header.IfNoneMatch.Any)
+        ZIO.scoped(withAspect.runZIO(request)).merge.map: r =>
           assertTrue(r.status == Status.Ok)
       },
     ),

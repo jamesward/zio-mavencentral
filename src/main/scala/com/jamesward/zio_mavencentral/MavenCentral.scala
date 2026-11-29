@@ -5,7 +5,6 @@ import nl.vroste.rezilience.CircuitBreaker.{CircuitBreakerOpen, WrappedError}
 import org.bouncycastle.bcpg.{ArmoredOutputStream, BCPGOutputStream, HashAlgorithmTags}
 import org.bouncycastle.openpgp.operator.jcajce.{JcaKeyFingerprintCalculator, JcaPGPContentSignerBuilder, JcePBESecretKeyDecryptorBuilder}
 import org.bouncycastle.openpgp.{PGPPrivateKey, PGPPublicKey, PGPSecretKeyRing, PGPSignature, PGPSignatureGenerator}
-import zio.direct.*
 import zio.http.*
 import zio.http.codec.PathCodec
 import zio.schema.{Schema, derived}
@@ -375,19 +374,18 @@ object MavenCentral:
       breaker: BreakerSettings = BreakerSettings(),
     ): ZLayer[Client, Nothing, MavenCentralRepo] =
       ZLayer.scoped:
-        defer:
-          val client = ZIO.service[Client].run
-          val built = ZIO.foreach(mirrors): mirror =>
-            CircuitBreaker.make[Throwable](
-              trippingStrategy = TrippingStrategy.failureRate(breaker.failureRate, breaker.window, breaker.minCalls, 10),
-              resetPolicy      = Retry.Schedules.exponentialBackoff(resetMin, resetMax),
-              isFailure        = trippingError,
-            ).map(Live(mirror, _))
-          .run
-          ZIO.foreachDiscard(built)(logStateChanges).run
-          val bucket = TokenBucket.make(rateLimit.perSecond, rateLimit.burst).run
-          val limited = Ref.make(0L).run
-          Repo(client, built, requestTimeout, rateLimit, bucket, limited)
+        for
+          client  <- ZIO.service[Client]
+          built   <- ZIO.foreach(mirrors): mirror =>
+                       CircuitBreaker.make[Throwable](
+                         trippingStrategy = TrippingStrategy.failureRate(breaker.failureRate, breaker.window, breaker.minCalls, 10),
+                         resetPolicy      = Retry.Schedules.exponentialBackoff(resetMin, resetMax),
+                         isFailure        = trippingError,
+                       ).map(Live(mirror, _))
+          _       <- ZIO.foreachDiscard(built)(logStateChanges)
+          bucket  <- TokenBucket.make(rateLimit.perSecond, rateLimit.burst)
+          limited <- Ref.make(0L)
+        yield Repo(client, built, requestTimeout, rateLimit, bucket, limited)
 
     private def logStateChanges(live: Live): ZIO[Scope, Nothing, Unit] =
       live.breaker.stateChanges.flatMap: changes =>
@@ -577,18 +575,17 @@ object MavenCentral:
   // `.orElseSucceed(Seq.empty)`, causing every version directory to leak
   // through as a fake artifact whenever Maven Central rate-limited us.
   private def versionsAtGroupPath(groupId: GroupId): ZIO[MavenCentralRepo, TemporaryServerError | Throwable, Seq[Version]] =
-    defer:
-      val path = artifactPath(groupId) / "maven-metadata.xml"
-      val (response, _) = Client.requestWithFallback(path, Method.GET).run
+    val path = artifactPath(groupId) / "maven-metadata.xml"
+    Client.requestWithFallback(path, Method.GET).flatMap: (response, _) =>
       response.status match
         case status if status.isSuccess =>
-          val body = response.body.asString.run
-          val xml  = scala.xml.XML.loadString(body)
-          (xml \ "versioning" \ "versions" \ "version").map(n => Version(n.text)).toSeq
+          response.body.asString.map: body =>
+            val xml = scala.xml.XML.loadString(body)
+            (xml \ "versioning" \ "versions" \ "version").map(n => Version(n.text)).toSeq
         case status if isAbsent(status) =>
-          ZIO.succeed(Seq.empty[Version]).run
+          ZIO.succeed(Seq.empty[Version])
         case _ =>
-          ZIO.fail(temporaryOrUnknown(response)).run
+          ZIO.fail(temporaryOrUnknown(response))
 
   // Removes any versions found in this groupId
     // While repo1 can't be asked, GCS's 404 for the group's metadata is unknown, not absent;
@@ -613,26 +610,21 @@ object MavenCentral:
    * file order must not be trusted.
    */
   def searchVersions(groupId: GroupId, artifactId: ArtifactId): ZIO[MavenCentralRepo, GroupIdOrArtifactIdNotFoundError | TemporaryServerError | Throwable, WithCacheInfo[Seq[Version]]] =
-    defer:
-      val metadata = mavenMetadata(groupId, artifactId).run
+    mavenMetadata(groupId, artifactId).map: metadata =>
       WithCacheInfo(versionsOf(metadata.value), metadata.maybeLastModified, metadata.maybeEtag, metadata.servedBy)
 
   def isModifiedSince(dateTime: ZonedDateTime, groupId: GroupId, maybeArtifactId: Option[ArtifactId] = None):
     ZIO[MavenCentralRepo, GroupIdNotFoundError | GroupIdOrArtifactIdNotFoundError | Throwable, Boolean] =
-      defer:
-        val path = maybeArtifactId.fold(artifactPath(groupId).addTrailingSlash)(artifactId => artifactPath(groupId, Some(ArtifactAndVersion(artifactId))) / "maven-metadata.xml")
-        val kind = if maybeArtifactId.isEmpty then RequestKind.Listing else RequestKind.Fresh
-        val (response, _) = Client.requestWithFallback(path, Method.HEAD, Headers(Header.IfModifiedSince(dateTime)), kind = kind).run
+      val path = maybeArtifactId.fold(artifactPath(groupId).addTrailingSlash)(artifactId => artifactPath(groupId, Some(ArtifactAndVersion(artifactId))) / "maven-metadata.xml")
+      val kind = if maybeArtifactId.isEmpty then RequestKind.Listing else RequestKind.Fresh
+      Client.requestWithFallback(path, Method.HEAD, Headers(Header.IfModifiedSince(dateTime)), kind = kind).flatMap: (response, _) =>
         response.status match
           case Status.Ok =>
             // workaround for MavenCentral exact time matching on file not working correctly
-            if response.header(Header.LastModified).map(_.value).contains(dateTime) then
-              ZIO.succeed(false).run
-            else
-              ZIO.succeed(true).run
-          case Status.NotModified => ZIO.succeed(false).run
-          case status if isAbsent(status) => ZIO.fail(maybeArtifactId.fold(GroupIdNotFoundError(groupId))(GroupIdOrArtifactIdNotFoundError(groupId, _))).run
-          case _ => ZIO.fail(temporaryOrUnknown(response)).run
+            ZIO.succeed(!response.header(Header.LastModified).map(_.value).contains(dateTime))
+          case Status.NotModified => ZIO.succeed(false)
+          case status if isAbsent(status) => ZIO.fail(maybeArtifactId.fold(GroupIdNotFoundError(groupId))(GroupIdOrArtifactIdNotFoundError(groupId, _)))
+          case _ => ZIO.fail(temporaryOrUnknown(response))
 
   /** Distinct versions sorted newest first by [[Version.ordering]]. */
   def newestFirst(versions: Seq[Version]): Seq[Version] =
@@ -679,33 +671,26 @@ object MavenCentral:
       .someOrFail(LatestNotFound(groupArtifact))
 
   def isArtifact(groupId: GroupId, artifactId: ArtifactId): ZIO[MavenCentralRepo, Throwable, Boolean] =
-    defer:
-      val metadata = mavenMetadata(groupId, artifactId).run
-      val body = metadata.value.toString
-      // checks that the maven-metadata.xml contains the groupId
-      body.contains(s"<groupId>$groupId</groupId>")
+    // checks that the maven-metadata.xml contains the groupId
+    mavenMetadata(groupId, artifactId).map(_.value.toString.contains(s"<groupId>$groupId</groupId>"))
     .catchAll:
       _ => ZIO.succeed(false)
 
   def artifactExists(groupId: GroupId, artifactId: ArtifactId, version: Version): ZIO[MavenCentralRepo, Throwable, Boolean] =
-    defer:
-      // The POM, not the version directory: every mirror has POMs, only repo1 has directory pages.
-      val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / s"$artifactId-$version.pom"
-      val (response, _) = Client.requestWithFallback(path, Method.HEAD, kind = RequestKind.Immutable).run
-      response.status.isSuccess
+    // The POM, not the version directory: every mirror has POMs, only repo1 has directory pages.
+    val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / s"$artifactId-$version.pom"
+    Client.requestWithFallback(path, Method.HEAD, kind = RequestKind.Immutable).map((response, _) => response.status.isSuccess)
 
   def pom(groupId: GroupId, artifactId: ArtifactId, version: Version): ZIO[MavenCentralRepo, NotFoundError | TemporaryServerError | Throwable, Elem] =
-    defer:
-      val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / s"$artifactId-$version.pom"
-      val (response, url) = Client.requestWithFallback(path, Method.GET, kind = RequestKind.Immutable).run
+    val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / s"$artifactId-$version.pom"
+    Client.requestWithFallback(path, Method.GET, kind = RequestKind.Immutable).flatMap: (response, _) =>
       response.status match
         case status if status.isSuccess =>
-          val body = response.body.asString.run
-          scala.xml.XML.loadString(body)
+          response.body.asString.map(scala.xml.XML.loadString)
         case status if isAbsent(status) =>
-          ZIO.fail(NotFoundError(groupId, artifactId, version)).run
+          ZIO.fail(NotFoundError(groupId, artifactId, version))
         case _ =>
-          ZIO.fail(temporaryOrUnknown(response)).run
+          ZIO.fail(temporaryOrUnknown(response))
 
   def mavenMetadata(groupId: GroupId, artifactId: ArtifactId): ZIO[MavenCentralRepo, GroupIdOrArtifactIdNotFoundError | TemporaryServerError | Throwable, WithCacheInfo[Elem]] =
     mavenMetadataIfModified(groupId, artifactId, None, None).someOrElseZIO(ZIO.dieMessage("304 without validators"))
@@ -717,43 +702,41 @@ object MavenCentral:
    */
   def mavenMetadataIfModified(groupId: GroupId, artifactId: ArtifactId, etag: Option[Header.ETag], lastModified: Option[ZonedDateTime]):
       ZIO[MavenCentralRepo, GroupIdOrArtifactIdNotFoundError | TemporaryServerError | Throwable, Option[WithCacheInfo[Elem]]] =
-    defer:
-      val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId))) / "maven-metadata.xml"
-      val validators = Headers(
-        etag.map(e => Header.Custom(Header.IfNoneMatch.name, e.renderedValue)).toList ++ lastModified.map(Header.IfModifiedSince(_)).toList
-      )
-      val (response, url) = Client.requestWithFallback(path, Method.GET, validators).run
+    val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId))) / "maven-metadata.xml"
+    val validators = Headers(
+      etag.map(e => Header.Custom(Header.IfNoneMatch.name, e.renderedValue)).toList ++ lastModified.map(Header.IfModifiedSince(_)).toList
+    )
+    Client.requestWithFallback(path, Method.GET, validators).flatMap: (response, url) =>
       response.status match
         case Status.NotModified =>
-          None
+          ZIO.none
         case status if status.isSuccess =>
-          val body = response.body.asString.run
-          Some(WithCacheInfo(
-            scala.xml.XML.loadString(body),
-            response.header(Header.LastModified).map(_.value),
-            response.header(Header.ETag),
-            Some(url),
-          ))
+          response.body.asString.map: body =>
+            Some(WithCacheInfo(
+              scala.xml.XML.loadString(body),
+              response.header(Header.LastModified).map(_.value),
+              response.header(Header.ETag),
+              Some(url),
+            ))
         case status if isAbsent(status) =>
-          ZIO.fail(GroupIdOrArtifactIdNotFoundError(groupId, artifactId)).run
+          ZIO.fail(GroupIdOrArtifactIdNotFoundError(groupId, artifactId))
         case _ =>
-          ZIO.fail(temporaryOrUnknown(response)).run
+          ZIO.fail(temporaryOrUnknown(response))
 
   /** The versions listed in a `maven-metadata.xml`, newest first. */
   def versionsOf(metadata: Elem): Seq[Version] =
     newestFirst((metadata \ "versioning" \ "versions" \ "version").map(n => Version(n.text)))
 
   private def artifactUrl(groupId: GroupId, artifactId: ArtifactId, version: Version)(filename: String): ZIO[MavenCentralRepo, NotFoundError | TemporaryServerError | Throwable, URL] =
-    defer:
-      val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / filename
-      val (response, url) = Client.requestWithFallback(path, Method.HEAD, kind = RequestKind.Immutable).run
+    val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / filename
+    Client.requestWithFallback(path, Method.HEAD, kind = RequestKind.Immutable).flatMap: (response, url) =>
       response.status match
         case status if status.isSuccess =>
-          ZIO.succeed(url).run
+          ZIO.succeed(url)
         case status if isAbsent(status) =>
-          ZIO.fail(NotFoundError(groupId, artifactId, version)).run
+          ZIO.fail(NotFoundError(groupId, artifactId, version))
         case _ =>
-          ZIO.fail(temporaryOrUnknown(response)).run
+          ZIO.fail(temporaryOrUnknown(response))
 
   /** URL to the main `.jar` for a GAV. */
   def jarUri(groupId: GroupId, artifactId: ArtifactId, version: Version): ZIO[MavenCentralRepo, NotFoundError | TemporaryServerError | Throwable, URL] =
@@ -769,8 +752,7 @@ object MavenCentral:
   // (random access, avoids the concurrency issues of streaming unarchivers under load).
   private def extractZipFile(zipPath: java.nio.file.Path, destination: File): ZIO[Any, Throwable, Set[String]] =
     ZIO.scoped:
-      defer:
-        val zipFile = ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(new java.util.zip.ZipFile(zipPath.toFile))).run
+      ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(java.util.zip.ZipFile(zipPath.toFile))).flatMap: zipFile =>
         ZIO.attemptBlockingIO:
           import scala.jdk.CollectionConverters.*
           zipFile.entries().nn.asScala.foldLeft(Set.empty[String]): (acc, entry) =>
@@ -783,7 +765,6 @@ object MavenCentral:
               val is = zipFile.getInputStream(entry).nn
               try Files.copy(is, targetPath) finally is.close()
               acc + entry.getName.nn
-        .run
 
   /**
    * Download a jar (or any binary blob) from `source` to `target`, returning
@@ -839,34 +820,29 @@ object MavenCentral:
    */
   def downloadJar(source: URL, target: File, responseTimeout: Duration = 60.seconds): ZIO[Client, Throwable, JarMeta] =
     ZIO.scoped:
-      defer:
-        val response =
-          Client.streaming(Request.get(source))
-            .timeoutFail(IOException(s"Request to $source timed out after ${responseTimeout.render}"))(responseTimeout)
-            .run
-        response.status match
-          case status if status.isError => ZIO.fail(temporaryOrUnknown(response)).run
-          case _ => // success, continue
-        response.body.asStream
-          .via(ZPipeline.rechunk(64 * 1024))
-          .run(ZSink.fromPath(target.toPath))
-          .run
-        JarMeta(
-          response.header(Header.LastModified).map(_.value),
-          response.header(Header.ETag),
-        )
+      for
+        response <- Client.streaming(Request.get(source))
+                      .timeoutFail(IOException(s"Request to $source timed out after ${responseTimeout.render}"))(responseTimeout)
+        _        <- ZIO.fail(temporaryOrUnknown(response)).when(response.status.isError)
+        _        <- response.body.asStream
+                      .via(ZPipeline.rechunk(64 * 1024))
+                      .run(ZSink.fromPath(target.toPath))
+      yield JarMeta(
+        response.header(Header.LastModified).map(_.value),
+        response.header(Header.ETag),
+      )
 
   // Download a zip to a temporary file, extract it to `destination`, then delete the tmp file.
   // The download step returns HTTP response headers for cache metadata extraction.
   private def downloadAndExtract(source: URL, destination: File): ZIO[Client, Throwable, (JarMeta, Set[String])] =
     ZIO.scoped:
-      defer:
-        val tmpFile = ZIO.acquireRelease(
-          ZIO.attemptBlockingIO(Files.createTempFile("mvncentral-dl-", ".zip").nn.toFile)
-        )(file => ZIO.attemptBlockingIO(Files.deleteIfExists(file.toPath)).ignoreLogged).run
-        val meta  = downloadJar(source, tmpFile).run
-        val files = extractZipFile(tmpFile.toPath, destination).run
-        (meta, files)
+      for
+        tmpFile <- ZIO.acquireRelease(
+                     ZIO.attemptBlockingIO(Files.createTempFile("mvncentral-dl-", ".zip").nn.toFile)
+                   )(file => ZIO.attemptBlockingIO(Files.deleteIfExists(file.toPath)).ignoreLogged)
+        meta    <- downloadJar(source, tmpFile)
+        files   <- extractZipFile(tmpFile.toPath, destination)
+      yield (meta, files)
 
   // Download and extract a zip, returning the list of extracted files along with
   // Maven Central cache metadata (Last-Modified / ETag) from the HTTP response.
@@ -924,11 +900,11 @@ object MavenCentral:
 
       val Live: ZLayer[Client, Throwable, Sonatype] =
         ZLayer.fromZIO:
-          defer:
-            val username = ZIO.systemWith(_.env("OSS_DEPLOY_USERNAME")).someOrFail(new RuntimeException("OSS_DEPLOY_USERNAME env var not set")).run
-            val password = ZIO.systemWith(_.env("OSS_DEPLOY_PASSWORD")).someOrFail(new RuntimeException("OSS_DEPLOY_PASSWORD env var not set")).run
-            val client = ZIO.serviceWith[Client](clientMiddleware(username, password)).run
-            Sonatype(client)
+          for
+            username <- ZIO.systemWith(_.env("OSS_DEPLOY_USERNAME")).someOrFail(RuntimeException("OSS_DEPLOY_USERNAME env var not set"))
+            password <- ZIO.systemWith(_.env("OSS_DEPLOY_PASSWORD")).someOrFail(RuntimeException("OSS_DEPLOY_PASSWORD env var not set"))
+            client   <- ZIO.serviceWith[Client](clientMiddleware(username, password))
+          yield Sonatype(client)
 
       /** Build a Sonatype client from explicit credentials. Use this when
        *  credentials don't come from `OSS_DEPLOY_USERNAME` /
@@ -974,11 +950,11 @@ object MavenCentral:
       ZIO.serviceWithZIO[Sonatype]:
         sonatype =>
           ZIO.scoped:
-            defer:
-              val boundary = Boundary.randomUUID.run
-              val body = uploadBody(filename, zip, boundary)
-              val response = sonatype.client.post("/api/v1/publisher/upload")(body).run
-              response.body.asString.run
+            for
+              boundary <- Boundary.randomUUID
+              response <- sonatype.client.post("/api/v1/publisher/upload")(uploadBody(filename, zip, boundary))
+              body     <- response.body.asString
+            yield body
 
     private case class StatusResponse(deploymentState: DeploymentState) derives Schema
 
@@ -986,11 +962,11 @@ object MavenCentral:
       ZIO.serviceWithZIO[Sonatype]:
         sonatype =>
           ZIO.scoped:
-            defer:
-              val request = Request.post(s"/api/v1/publisher/status", Body.empty).addQueryParam("id", deploymentId)
-              val response = sonatype.client.batched(request).run
-              val statusResponse = response.body.asJson[StatusResponse].run
-              statusResponse.deploymentState
+            val request = Request.post(s"/api/v1/publisher/status", Body.empty).addQueryParam("id", deploymentId)
+            for
+              response       <- sonatype.client.batched(request)
+              statusResponse <- response.body.asJson[StatusResponse]
+            yield statusResponse.deploymentState
 
     private def publish(deploymentId: DeploymentId): ZIO[Sonatype, Throwable, Unit] =
       ZIO.serviceWithZIO[Sonatype]:
@@ -1012,19 +988,15 @@ object MavenCentral:
       ZIO.serviceWithZIO[Sonatype]:
         sonatype =>
           ZIO.scoped:
-            defer:
-              val deploymentId = MavenCentral.Deploy.upload(filename, zip).run
-
-              val (_, status) = MavenCentral.Deploy.checkStatus(deploymentId)
-                .repeat(Schedule.exponential(1.second) && Schedule.recurUntil(_.isFinal))
-                .timeout(5.minutes)
-                .someOrFail(RuntimeException("Timed out waiting for deployment to finish processing"))
-                .run
-
-              if status == DeploymentState.VALIDATED then
-                MavenCentral.Deploy.publish(deploymentId).run
-              else
-                ZIO.fail(RuntimeException(s"Deployment failed with status $status")).run
+            for
+              deploymentId <- MavenCentral.Deploy.upload(filename, zip)
+              (_, status)  <- MavenCentral.Deploy.checkStatus(deploymentId)
+                                .repeat(Schedule.exponential(1.second) && Schedule.recurUntil(_.isFinal))
+                                .timeout(5.minutes)
+                                .someOrFail(RuntimeException("Timed out waiting for deployment to finish processing"))
+              _            <- if status == DeploymentState.VALIDATED then MavenCentral.Deploy.publish(deploymentId)
+                              else ZIO.fail(RuntimeException(s"Deployment failed with status $status"))
+            yield ()
 
   trait Signer:
     def ascSign(toSign: Chunk[Byte]): IO[Throwable, Option[Chunk[Byte]]]
@@ -1082,11 +1054,12 @@ object MavenCentral:
       // close(), and BCPGOutputStream may buffer partial packet data.
       ZIO.attempt(ChunkBuilder.make[Byte]()).flatMap: builder =>
         ZIO.scoped:
-          defer:
-            val rawOut = ZIO.fromAutoCloseable(ZIO.attempt(ChunkBuilderOutputStream(builder))).run
-            val armor = ZIO.fromAutoCloseable(ZIO.attempt(ArmoredOutputStream(rawOut))).run
-            val bOut = ZIO.fromAutoCloseable(ZIO.attempt(BCPGOutputStream(armor))).run
-            ZIO.attempt(generator.generate().encode(bOut)).run
+          for
+            rawOut <- ZIO.fromAutoCloseable(ZIO.attempt(ChunkBuilderOutputStream(builder)))
+            armor  <- ZIO.fromAutoCloseable(ZIO.attempt(ArmoredOutputStream(rawOut)))
+            bOut   <- ZIO.fromAutoCloseable(ZIO.attempt(BCPGOutputStream(armor)))
+            _      <- ZIO.attempt(generator.generate().encode(bOut))
+          yield ()
         .as(builder.result())
 
     override def newSession: IO[Throwable, Signer.Session] =

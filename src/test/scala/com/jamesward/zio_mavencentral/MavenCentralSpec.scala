@@ -2,7 +2,6 @@ package com.jamesward.zio_mavencentral
 
 import MavenCentral.{*, given}
 import zio.*
-import zio.direct.*
 import zio.http.{Client, Handler, Method, Path, Response, Routes, Server, Status, URL, ZClientAspect}
 import zio.stream.ZStream
 import zio.test.*
@@ -43,6 +42,13 @@ object MavenCentralSpec extends ZIOSpecDefault:
         && failure(group).exists(_.isInstanceOf[GroupIdNotFoundError])
         && failure(modified).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError])
 
+  private def finalStatus(deploymentId: String): ZIO[MavenCentral.Deploy.Sonatype, Throwable, MavenCentral.Deploy.DeploymentState] =
+    MavenCentral.Deploy.checkStatus(deploymentId)
+      .filterOrFail(_.isFinal)(IllegalStateException("Waiting on final deployment status")) // todo: add current state to error
+      .retry(Schedule.exponential(1.second))
+      .ensuring(MavenCentral.Deploy.drop(deploymentId).ignore)
+      .debug
+
   def spec = suite("MavenCentral")(
     suite("artifacts")(
       test("artifactPath"):
@@ -53,85 +59,74 @@ object MavenCentralSpec extends ZIOSpecDefault:
         )
       ,
       test("searchArtifacts"):
-        defer:
-          val webjarArtifacts = searchArtifacts(GroupId("org.webjars")).run.value
-          val webjarNpmArtifacts = searchArtifacts(GroupId("org.webjars.npm")).run.value
-          val springdataArtifacts = searchArtifacts(GroupId("org.springframework.data")).run.value
-          val err = searchArtifacts(GroupId("zxcv12313asdf")).flip.run
-
-          assertTrue(
-            webjarArtifacts.size > 1000,
-            !webjarNpmArtifacts.contains(ArtifactId("3.10.9")),
-            springdataArtifacts.size > 10,
-            err.isInstanceOf[GroupIdNotFoundError],
-          )
+        for
+          webjarArtifacts     <- searchArtifacts(GroupId("org.webjars")).map(_.value)
+          webjarNpmArtifacts  <- searchArtifacts(GroupId("org.webjars.npm")).map(_.value)
+          springdataArtifacts <- searchArtifacts(GroupId("org.springframework.data")).map(_.value)
+          err                 <- searchArtifacts(GroupId("zxcv12313asdf")).flip
+        yield assertTrue(
+          webjarArtifacts.size > 1000,
+          !webjarNpmArtifacts.contains(ArtifactId("3.10.9")),
+          springdataArtifacts.size > 10,
+          err.isInstanceOf[GroupIdNotFoundError],
+        )
       ,
       test("searchVersions"):
-        defer:
-          val versions = searchVersions(GroupId("org.webjars"), ArtifactId("jquery")).run.value
-          val err = searchVersions(GroupId("com.jamesward"), ArtifactId("zxcvasdf")).flip.run
-
-          assertTrue(
-            versions.contains("3.6.4"),
-            versions.indexOf(Version("1.12.4")) < versions.indexOf(Version("1.5.2")),
-            err.isInstanceOf[GroupIdOrArtifactIdNotFoundError],
-          )
+        for
+          versions <- searchVersions(GroupId("org.webjars"), ArtifactId("jquery")).map(_.value)
+          err      <- searchVersions(GroupId("com.jamesward"), ArtifactId("zxcvasdf")).flip
+        yield assertTrue(
+          versions.contains("3.6.4"),
+          versions.indexOf(Version("1.12.4")) < versions.indexOf(Version("1.5.2")),
+          err.isInstanceOf[GroupIdOrArtifactIdNotFoundError],
+        )
       ,
       test("searchVersions does not change versions"):
-        defer:
-          val versions = searchVersions(GroupId("io.jenkins.archetypes"), ArtifactId("archetypes-parent")).run.value
+        searchVersions(GroupId("io.jenkins.archetypes"), ArtifactId("archetypes-parent")).map: versions =>
           assertTrue:
-            versions.contains("1.21")
+            versions.value.contains("1.21")
       ,
       test("isModifiedSince groupId"):
-        defer:
-          val artifacts = searchArtifacts(GroupId("org.webjars")).run
-          val lastModified = artifacts.maybeLastModified.get
-
-          val isModifiedSinceLastModified = isModifiedSince(lastModified, GroupId("org.webjars")).run
-
-          val isModifiedSinceLongAgo = isModifiedSince(ZonedDateTime.now().minusYears(10), GroupId("org.webjars")).run
-
-          assertTrue(
-            !isModifiedSinceLastModified,
-            isModifiedSinceLongAgo
-          )
+        for
+          artifacts                   <- searchArtifacts(GroupId("org.webjars"))
+          lastModified                 = artifacts.maybeLastModified.get
+          isModifiedSinceLastModified <- isModifiedSince(lastModified, GroupId("org.webjars"))
+          isModifiedSinceLongAgo      <- isModifiedSince(ZonedDateTime.now().minusYears(10), GroupId("org.webjars"))
+        yield assertTrue(
+          !isModifiedSinceLastModified,
+          isModifiedSinceLongAgo
+        )
       ,
       test("isModifiedSince artifactId"):
-        defer:
-          val versions = searchVersions(GroupId("org.webjars"), ArtifactId("bootstrap")).run
-          val lastModified = versions.maybeLastModified.get
-
-          val isModifiedSinceLastModified = isModifiedSince(lastModified, GroupId("org.webjars"), Some(ArtifactId("bootstrap"))).run
-
-          val isModifiedSinceLongAgo = isModifiedSince(ZonedDateTime.now().minusYears(10), GroupId("org.webjars"), Some(ArtifactId("bootstrap"))).run
-
-          val isModifiedSinceFuture = isModifiedSince(ZonedDateTime.now().plusSeconds(1), GroupId("org.webjars"), Some(ArtifactId("bootstrap"))).run
-
-          assertTrue(
-            !isModifiedSinceLastModified,
-            isModifiedSinceLongAgo,
-            !isModifiedSinceFuture
-          )
+        for
+          versions                    <- searchVersions(GroupId("org.webjars"), ArtifactId("bootstrap"))
+          lastModified                 = versions.maybeLastModified.get
+          isModifiedSinceLastModified <- isModifiedSince(lastModified, GroupId("org.webjars"), Some(ArtifactId("bootstrap")))
+          isModifiedSinceLongAgo      <- isModifiedSince(ZonedDateTime.now().minusYears(10), GroupId("org.webjars"), Some(ArtifactId("bootstrap")))
+          isModifiedSinceFuture       <- isModifiedSince(ZonedDateTime.now().plusSeconds(1), GroupId("org.webjars"), Some(ArtifactId("bootstrap")))
+        yield assertTrue(
+          !isModifiedSinceLastModified,
+          isModifiedSinceLongAgo,
+          !isModifiedSinceFuture
+        )
       ,
       test("latest"):
-        defer:
-          assertTrue(latest(GroupId("com.jamesward"), ArtifactId("travis-central-test")).run.get == Version("0.0.15"))
+        latest(GroupId("com.jamesward"), ArtifactId("travis-central-test")).map: version =>
+          assertTrue(version.get == Version("0.0.15"))
       ,
       test("coordinates Maven Central rejects with 400 are not found, not errors"):
         // repo1.maven.org answers 400 for a NUL or invalid UTF-8 in a segment,
         // and for a segment over ~1,100 characters (issue javadoccentral#270).
         val malformed = List("x\u0000", "x\uFFFD\u0000", "a" * 1200)
-        defer:
-          val results = ZIO.foreach(malformed): bad =>
-            defer:
-              val ga     = GroupArtifact(GroupId("com.foo"), ArtifactId(bad))
-              val meta   = mavenMetadata(GroupId("com.foo"), ArtifactId(bad)).exit.run
-              val latest = latestOrFail(ga).exit.run
-              val url    = javadocUri(GroupId("com.foo"), ArtifactId(bad), Version("1.0")).exit.run
-              val group  = searchArtifacts(GroupId(bad)).exit.run
-              (meta, latest, url, group)
-          .run
+        ZIO.foreach(malformed): bad =>
+          val ga = GroupArtifact(GroupId("com.foo"), ArtifactId(bad))
+          for
+            meta   <- mavenMetadata(GroupId("com.foo"), ArtifactId(bad)).exit
+            latest <- latestOrFail(ga).exit
+            url    <- javadocUri(GroupId("com.foo"), ArtifactId(bad), Version("1.0")).exit
+            group  <- searchArtifacts(GroupId(bad)).exit
+          yield (meta, latest, url, group)
+        .map: results =>
           assertTrue(results.forall: (meta, latest, url, group) =>
             meta.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError])
               && latest.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError])
@@ -140,30 +135,27 @@ object MavenCentralSpec extends ZIOSpecDefault:
           )
       ,
       test("isArtifact"):
-        defer:
-          assertTrue(
-            isArtifact(GroupId("com.jamesward"), ArtifactId("travis-central-test")).run,
-            !isArtifact(GroupId("org.springframework"), ArtifactId("data")).run,
-            !isArtifact(GroupId("org.springframework"), ArtifactId("cloud")).run,
-          )
+        for
+          travis <- isArtifact(GroupId("com.jamesward"), ArtifactId("travis-central-test"))
+          data   <- isArtifact(GroupId("org.springframework"), ArtifactId("data"))
+          cloud  <- isArtifact(GroupId("org.springframework"), ArtifactId("cloud"))
+        yield assertTrue(travis, !data, !cloud)
       ,
       test("artifactExists"):
-        defer:
-          assertTrue(
-            artifactExists(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15")).run,
-            !artifactExists(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.0")).run,
-          )
+        for
+          released   <- artifactExists(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15"))
+          unreleased <- artifactExists(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.0"))
+        yield assertTrue(released, !unreleased)
       ,
       test("javadocUri"):
-        defer:
-          val doesExist = javadocUri(GroupId("org.webjars"), ArtifactId("webjars-locator-core"), Version("0.52")).run
-          val doesNotExist = javadocUri(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15")).exit.run // todo: flip no worky?
-
-          assertTrue(
-            doesNotExist == Exit.fail(NotFoundError(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15"))),
-            // An immutable file: served by GCS when it has it (it does for an old release).
-            URL.decode(s"${gcsMirror.encode}org/webjars/webjars-locator-core/0.52/webjars-locator-core-0.52-javadoc.jar").contains(doesExist),
-          )
+        for
+          doesExist    <- javadocUri(GroupId("org.webjars"), ArtifactId("webjars-locator-core"), Version("0.52"))
+          doesNotExist <- javadocUri(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15")).exit // todo: flip no worky?
+        yield assertTrue(
+          doesNotExist == Exit.fail(NotFoundError(GroupId("com.jamesward"), ArtifactId("travis-central-test"), Version("0.0.15"))),
+          // An immutable file: served by GCS when it has it (it does for an old release).
+          URL.decode(s"${gcsMirror.encode}org/webjars/webjars-locator-core/0.52/webjars-locator-core-0.52-javadoc.jar").contains(doesExist),
+        )
       ,
       test("downloadAndExtractZipWithCacheInfo"):
         val url = URL.decode("https://repo1.maven.org/maven2/com/jamesward/travis-central-test/0.0.15/travis-central-test-0.0.15.jar").toOption.get
@@ -246,34 +238,30 @@ object MavenCentralSpec extends ZIOSpecDefault:
       test("with repo1 unreachable, a group listing comes from GCS's bucket API"):
         val unreachable = URL.decode("https://zxcvasdf123124zxcv.com/maven2/").toOption.get
         val repo = MavenCentralRepo.custom(mirrors = List(Mirror(unreachable, authoritative = true, Listings.Html), gcsMirrorSpec))
-        defer:
-          val fromGcs   = searchArtifacts(GroupId("com.jamesward")).provideSome[Client](repo).run
-          val fromRepo1 = searchArtifacts(GroupId("com.jamesward")).run
-          assertTrue(
-            fromGcs.servedBy.exists(_.encode.startsWith(gcsMirror.encode)),
-            fromGcs.value.contains(ArtifactId("zio-mavencentral_3")),
-            fromRepo1.value.toSet.subsetOf(fromGcs.value.toSet) || fromGcs.value.toSet.subsetOf(fromRepo1.value.toSet),
-          )
+        for
+          fromGcs   <- searchArtifacts(GroupId("com.jamesward")).provideSome[Client](repo)
+          fromRepo1 <- searchArtifacts(GroupId("com.jamesward"))
+        yield assertTrue(
+          fromGcs.servedBy.exists(_.encode.startsWith(gcsMirror.encode)),
+          fromGcs.value.contains(ArtifactId("zio-mavencentral_3")),
+          fromRepo1.value.toSet.subsetOf(fromGcs.value.toSet) || fromGcs.value.toSet.subsetOf(fromRepo1.value.toSet),
+        )
       ,
       test("the default mirrors serve a javadoc jar from GCS"):
-        defer:
-          val target = ZIO.attemptBlockingIO(Files.createTempFile("gcs-jar", ".jar").nn.toFile).orDie.run
-          JarCache.mavenCentralDownloader("javadoc")(gav("org.webjars", "webjars-locator-core", "0.52"), target).run
-          val size = ZIO.attemptBlockingIO(target.length()).orDie.run
-          assertTrue(size > 10_000L)
+        for
+          target <- ZIO.attemptBlockingIO(Files.createTempFile("gcs-jar", ".jar").nn.toFile).orDie
+          _      <- JarCache.mavenCentralDownloader("javadoc")(gav("org.webjars", "webjars-locator-core", "0.52"), target)
+          size   <- ZIO.attemptBlockingIO(target.length()).orDie
+        yield assertTrue(size > 10_000L)
       ,
       test("pom"):
-        defer:
-          val myPom = pom(GroupId("com.jamesward"), ArtifactId("zio-mavencentral_3"), Version("0.1.1")).run
-
+        pom(GroupId("com.jamesward"), ArtifactId("zio-mavencentral_3"), Version("0.1.1")).map: myPom =>
           assertTrue(
             (myPom \ "name").text == "zio-mavencentral"
           )
       ,
       test("maven-metadata"):
-        defer:
-          val myMavenMetadata = mavenMetadata(GroupId("com.jamesward"), ArtifactId("zio-mavencentral_3")).run
-
+        mavenMetadata(GroupId("com.jamesward"), ArtifactId("zio-mavencentral_3")).map: myMavenMetadata =>
           assertTrue(
             (myMavenMetadata.value \ "groupId").text == "com.jamesward",
             myMavenMetadata.maybeLastModified.isDefined
@@ -284,62 +272,43 @@ object MavenCentralSpec extends ZIOSpecDefault:
       // The fake mirror answers every request with one status, so each mapping
       // is tested whatever Maven Central does on the day.
       test("404, 400 and 414 are not found everywhere"):
-        defer:
-          val port = Server.install(Routes(Method.ANY / zio.http.trailing -> Handler.fromFunction[zio.http.Request](statusFor))).run
-          val results = ZIO.foreach(List(Status.NotFound, Status.BadRequest, Status.RequestUriTooLong))(notFoundEverywhere(port, _)).run
-          assertTrue(results.forall(identity))
+        for
+          port    <- Server.install(Routes(Method.ANY / zio.http.trailing -> Handler.fromFunction[zio.http.Request](statusFor)))
+          results <- ZIO.foreach(List(Status.NotFound, Status.BadRequest, Status.RequestUriTooLong))(notFoundEverywhere(port, _))
+        yield assertTrue(results.forall(identity))
       ,
       test("latestOrFail types an unreachable upstream as LatestUnavailable, not a defect"):
-        defer:
-          val port = Server.install(Routes(Method.ANY / zio.http.trailing -> Handler.fromFunction[zio.http.Request](statusFor))).run
-          val ga   = GroupArtifact(GroupId("com.foo"), ArtifactId("bar"))
-          val exit = latestOrFail(ga).exit.provideSome[Client](fakeRepo(port, Status.ServiceUnavailable)).run
-          assertTrue(failure(exit).exists:
-            case LatestUnavailable(g, reason) => g == ga && reason.contains("503")
-            case _                            => false
-          )
+        val ga = GroupArtifact(GroupId("com.foo"), ArtifactId("bar"))
+        for
+          port <- Server.install(Routes(Method.ANY / zio.http.trailing -> Handler.fromFunction[zio.http.Request](statusFor)))
+          exit <- latestOrFail(ga).exit.provideSome[Client](fakeRepo(port, Status.ServiceUnavailable))
+        yield assertTrue(failure(exit).exists:
+          case LatestUnavailable(g, reason) => g == ga && reason.contains("503")
+          case _                            => false
+        )
     ).provide(Server.defaultWith(_.onAnyOpenPort), Client.default) @@ TestAspect.withLiveClock @@ TestAspect.sequential,
     suite("deploy")(
       test("fail verification"):
         val filename = "momentjs-exists.zip"
         val zip = getClass.getResourceAsStream(s"/$filename").nn.readAllBytes()
 
-        defer:
-          val deploymentId = MavenCentral.Deploy.upload(filename, zip).debug.run
-
-          val status = MavenCentral.Deploy.checkStatus(deploymentId)
-            .filterOrFail(_.isFinal)(IllegalStateException("Waiting on final deployment status")) // todo: add current state to error
-            .retry(Schedule.exponential(1.second))
-            .ensuring(MavenCentral.Deploy.drop(deploymentId).ignore)
-            .debug
-            .run
-
-          assertTrue(status == MavenCentral.Deploy.DeploymentState.FAILED)
+        for
+          deploymentId <- MavenCentral.Deploy.upload(filename, zip).debug
+          status       <- finalStatus(deploymentId)
+        yield assertTrue(status == MavenCentral.Deploy.DeploymentState.FAILED)
       , test("upload and verify"):
         val filename = "momentjs-valid.zip"
         val zip = getClass.getResourceAsStream(s"/$filename").nn.readAllBytes()
 
-        defer:
-          val deploymentId = MavenCentral.Deploy.upload(
-            filename,
-            ZStream.fromChunk(Chunk.fromArray(zip)),
-          ).debug.run
-
-          val status = MavenCentral.Deploy.checkStatus(deploymentId)
-            .filterOrFail(_.isFinal)(IllegalStateException("Waiting on final deployment status")) // todo: add current state to error
-            .retry(Schedule.exponential(1.second))
-            .ensuring(MavenCentral.Deploy.drop(deploymentId).ignore)
-            .debug
-            .run
-
-          assertTrue(status == MavenCentral.Deploy.DeploymentState.VALIDATED)
+        for
+          deploymentId <- MavenCentral.Deploy.upload(filename, ZStream.fromChunk(Chunk.fromArray(zip))).debug
+          status       <- finalStatus(deploymentId)
+        yield assertTrue(status == MavenCentral.Deploy.DeploymentState.VALIDATED)
 //      , test("upload and publish"):
 //        val filename = "tailwindcss-4.1.15.zip"
 //        val zip = getClass.getResourceAsStream(s"/$filename").nn.readAllBytes()
 //
-//        defer:
-//          MavenCentral.Deploy.uploadVerifyAndPublish(filename, zip).run
-//          assertCompletes
+//        MavenCentral.Deploy.uploadVerifyAndPublish(filename, zip).as(assertCompletes)
     ).provide(Client.default.update(_ @@ ZClientAspect.requestLogging()), MavenCentral.Deploy.Sonatype.Live) @@ TestAspect.ifEnvSet("OSS_DEPLOY_USERNAME") @@ TestAspect.ifEnvSet("OSS_DEPLOY_PASSWORD") @@ TestAspect.withLiveSystem @@ TestAspect.withLiveClock
   )
 

@@ -3,7 +3,6 @@ package com.jamesward.zio_mavencentral
 import com.jamesward.zio_mavencentral.MavenCentral.{GroupArtifactVersion, JarMeta, MavenCentralRepo, NotFoundError}
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.{Client, Header, URL}
 import zio.stream.{ZPipeline, ZSink, ZStream}
 
@@ -105,30 +104,38 @@ final class JarCache private (
    *     here; a later `get` tries again.
    */
   def get(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarCache.GetError, JarCache.JarHandle] =
-    defer:
-      jars.get(gav).run match
-        case Some(entry) =>
-          JarCache.JarHandle(entry)
-        case None =>
-          val myPromise    = Promise.make[JarCache.GetError, JarCache.JarHandle].run
-          val maybeWaiting = pendingFetches.putIfAbsent(gav, myPromise).run
-          maybeWaiting match
-            case Some(inFlight) =>
-              ZIO.logAnnotate(
-                LogAnnotation("label", label),
-                LogAnnotation("gav", gav.toString),
-              )(ZIO.logInfo("Awaiting in-flight jar fetch")).run
-              inFlight.await.run
-            case None =>
-              // We won the single-flight slot. Re-check `jars` before
-              // downloading: a prior winner for this GAV may have
-              // completed between our `jars.get` (which saw None) and our
-              // `putIfAbsent`. That winner does `jars.put` *before* it
-              // removes its pending slot, so if we don't re-check here we
-              // can win a stale slot and redundantly re-download an entry
-              // that already exists (the CI-flaky "downloads twice" race).
-              val fresh =
-                jars.get(gav).run match
+    jars.get(gav).flatMap:
+      case Some(entry) =>
+        ZIO.succeed(JarCache.JarHandle(entry))
+      case None =>
+        for
+          myPromise    <- Promise.make[JarCache.GetError, JarCache.JarHandle]
+          maybeWaiting <- pendingFetches.putIfAbsent(gav, myPromise)
+          handle       <- maybeWaiting.fold(fetchAsWinner(gav, myPromise))(awaitInFlight(gav, _))
+        yield handle
+
+  private def awaitInFlight(
+    gav: GroupArtifactVersion,
+    inFlight: Promise[JarCache.GetError, JarCache.JarHandle],
+  ): IO[JarCache.GetError, JarCache.JarHandle] =
+    ZIO.logAnnotate(
+      LogAnnotation("label", label),
+      LogAnnotation("gav", gav.toString),
+    )(ZIO.logInfo("Awaiting in-flight jar fetch")) *> inFlight.await
+
+  private def fetchAsWinner(
+    gav: GroupArtifactVersion,
+    myPromise: Promise[JarCache.GetError, JarCache.JarHandle],
+  ): ZIO[Client & MavenCentralRepo, JarCache.GetError, JarCache.JarHandle] =
+    // We won the single-flight slot. Re-check `jars` before
+    // downloading: a prior winner for this GAV may have
+    // completed between our `jars.get` (which saw None) and our
+    // `putIfAbsent`. That winner does `jars.put` *before* it
+    // removes its pending slot, so if we don't re-check here we
+    // can win a stale slot and redundantly re-download an entry
+    // that already exists (the CI-flaky "downloads twice" race).
+    for
+      fresh  <- jars.get(gav).map:
                   case Some(entry) => ZIO.succeed(JarCache.JarHandle(entry))
                   case None        =>
                     // Upstream corruption is usually a transient truncated /
@@ -138,16 +145,13 @@ final class JarCache private (
                     // UpstreamCorruptError only — never on NotFound (a 404
                     // won't become present by retrying).
                     fetchAndOpen(gav).retry(
-                      Schedule.recurs(JarCache.corruptRetries).whileInput[JarCache.GetError] {
+                      Schedule.recurs(JarCache.corruptRetries).whileInput[JarCache.GetError]:
                         case _: JarCache.UpstreamCorruptError     => true
                         case _: NotFoundError                     => false
                         case _: JarCache.UpstreamUnavailableError => false
-                      }
                     )
-              fresh
-                .onExit: exit =>
-                  pendingFetches.remove(gav) *> myPromise.done(exit)
-                .run
+      handle <- fresh.onExit(exit => pendingFetches.remove(gav) *> myPromise.done(exit))
+    yield handle
 
   /**
    * Cache miss path: download the jar, open a `ZipFile` for it, and
@@ -167,52 +171,47 @@ final class JarCache private (
    * distinguish "cannot be parsed" from "doesn't exist."
    */
   private def fetchAndOpen(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarCache.GetError, JarCache.JarHandle] =
-    defer:
-      val jarFile = File(cacheDir, JarCache.jarFileName(gav))
-      ZIO.logAnnotate(
-        LogAnnotation("label", label),
-        LogAnnotation("gav", gav.toString),
-      )(ZIO.logInfo("Downloading jar")).run
+    val jarFile = File(cacheDir, JarCache.jarFileName(gav))
+    for
+      _                <- ZIO.logAnnotate(
+                            LogAnnotation("label", label),
+                            LogAnnotation("gav", gav.toString),
+                          )(ZIO.logInfo("Downloading jar"))
       // A failed transfer can leave a partial file behind; remove it so a
       // later attempt starts clean.
-      val (duration, meta) = download(gav, jarFile)
-        .tapError(_ => ZIO.attemptBlockingIO(jarFile.delete()).ignore)
-        .timed
-        .run
-      val sizeBytes        = ZIO.attempt(jarFile.length()).orDie.run
-      ZIO.logAnnotate(
-        LogAnnotation("label", label),
-        LogAnnotation("gav", gav.toString),
-        LogAnnotation("sizeKb", (sizeBytes / 1024).toString),
-        LogAnnotation("durationMs", duration.toMillis.toString),
-      )(ZIO.logInfo("Downloaded jar")).run
+      (duration, meta) <- download(gav, jarFile)
+                            .tapError(_ => ZIO.attemptBlockingIO(jarFile.delete()).ignore)
+                            .timed
+      sizeBytes        <- ZIO.attempt(jarFile.length()).orDie
+      _                <- ZIO.logAnnotate(
+                            LogAnnotation("label", label),
+                            LogAnnotation("gav", gav.toString),
+                            LogAnnotation("sizeKb", (sizeBytes / 1024).toString),
+                            LogAnnotation("durationMs", duration.toMillis.toString),
+                          )(ZIO.logInfo("Downloaded jar"))
+      zipFile          <- openDownloaded(gav, jarFile, sizeBytes)
+      state            <- Ref.make(JarCache.EntryState(refCount = 0, zip = Some(zipFile)))
+      promotionMutex   <- Semaphore.make(1)
+      lastAccess       <- Ref.make(java.lang.System.nanoTime())
+      entry             = JarCache.CacheEntry(gav, jarFile, sizeBytes, meta, state, promotionMutex, lastAccess)
+      _                <- jars.put(gav, entry)
+    yield JarCache.JarHandle(entry)
 
-      val zipFile =
-        ZIO.attemptBlockingIO(ZipFile(jarFile)).foldZIO(
-          {
-            case e: java.util.zip.ZipException =>
-              ZIO.logAnnotate(
-                LogAnnotation("label", label),
-                LogAnnotation("gav", gav.toString),
-                LogAnnotation("sizeBytes", sizeBytes.toString),
-                LogAnnotation("error", Option(e.getMessage).getOrElse("-")),
-              )(ZIO.logWarning("Corrupt jar from upstream")) *>
-                ZIO.attempt(jarFile.delete()).ignore *>
-                ZIO.fail(JarCache.UpstreamCorruptError(gav, sizeBytes, Option(e.getMessage).getOrElse("zip parse failed").nn))
-            case e =>
-              // Any other I/O failure (FS broken, OOM, etc.) is a defect —
-              // not something a route handler can meaningfully recover from.
-              ZIO.die(e)
-          },
-          zip => ZIO.succeed(zip),
-        ).run
-
-      val state          = Ref.make(JarCache.EntryState(refCount = 0, zip = Some(zipFile))).run
-      val promotionMutex = Semaphore.make(1).run
-      val lastAccess     = Ref.make(java.lang.System.nanoTime()).run
-      val entry          = JarCache.CacheEntry(gav, jarFile, sizeBytes, meta, state, promotionMutex, lastAccess)
-      jars.put(gav, entry).run
-      JarCache.JarHandle(entry)
+  private def openDownloaded(gav: GroupArtifactVersion, jarFile: File, sizeBytes: Long): IO[JarCache.UpstreamCorruptError, ZipFile] =
+    ZIO.attemptBlockingIO(ZipFile(jarFile)).catchAll:
+      case e: java.util.zip.ZipException =>
+        ZIO.logAnnotate(
+          LogAnnotation("label", label),
+          LogAnnotation("gav", gav.toString),
+          LogAnnotation("sizeBytes", sizeBytes.toString),
+          LogAnnotation("error", Option(e.getMessage).getOrElse("-")),
+        )(ZIO.logWarning("Corrupt jar from upstream")) *>
+          ZIO.attempt(jarFile.delete()).ignore *>
+          ZIO.fail(JarCache.UpstreamCorruptError(gav, sizeBytes, Option(e.getMessage).getOrElse("zip parse failed").nn))
+      case e =>
+        // Any other I/O failure (FS broken, OOM, etc.) is a defect —
+        // not something a route handler can meaningfully recover from.
+        ZIO.die(e)
 
   /** Number of cached jars (warm + cold). */
   def size: UIO[Int] =
@@ -251,17 +250,11 @@ final class JarCache private (
     jars.toChunk.flatMap: kvs =>
       val now = java.lang.System.nanoTime()
       ZIO.foreach(kvs): (gav, entry) =>
-        defer:
-          val demoted = entry.tryDemote(now, warmTtlNanos, label).run
-          val evicted =
-            coldTtlNanosOpt match
-              case Some(ttl) =>
-                val didEvict = entry.tryEvict(now, ttl, label).run
-                if didEvict then jars.remove(gav).run
-                didEvict
-              case None =>
-                false
-          (demoted, evicted)
+        for
+          demoted <- entry.tryDemote(now, warmTtlNanos, label)
+          evicted <- coldTtlNanosOpt.fold(ZIO.succeed(false)): ttl =>
+                       entry.tryEvict(now, ttl, label).tap(jars.remove(gav).when(_))
+        yield (demoted, evicted)
       .map: results =>
         (results.count(_._1), results.count(_._2))
 
@@ -424,25 +417,22 @@ object JarCache:
     def acquire: ZIO[Scope, Nothing, ZipFile] =
       ZIO.acquireRelease(
         // Acquire: timestamp + atomically read-or-bump under state.modify.
-        defer:
+        for
           // Refuse to acquire on a closed entry. This catches both the
           // app-shutdown case and the cold-evicted case; without it we'd
           // happily try to re-open a fresh `ZipFile` against a file the
           // caller is no longer entitled to use (and which, after
           // eviction, has been deleted from disk anyway).
-          if closedFlag.get() then
-            ZIO.dieMessage(s"JarCache entry $gav used after close (cache shutdown or cold eviction)").run
-
-          lastAccess.set(java.lang.System.nanoTime()).run
-          val maybeWarmZip =
-            state.modify: s =>
-              s.zip match
-                case Some(zip) => (Some(zip), s.copy(refCount = s.refCount + 1))
-                case None      => (None, s)
-            .run
-          maybeWarmZip match
-            case Some(zip) => zip
-            case None      => promote.run
+          _   <- ZIO.dieMessage(s"JarCache entry $gav used after close (cache shutdown or cold eviction)")
+                   .when(closedFlag.get())
+          _   <- lastAccess.set(java.lang.System.nanoTime())
+          zip <- state
+                   .modify: s =>
+                     s.zip match
+                       case Some(zip) => (Some(zip), s.copy(refCount = s.refCount + 1))
+                       case None      => (None, s)
+                   .someOrElseZIO(promote)
+        yield zip
       )(_ => state.update(s => s.copy(refCount = s.refCount - 1)))
 
     /**
@@ -457,18 +447,17 @@ object JarCache:
      */
     private def promote: ZIO[Any, Nothing, ZipFile] =
       promotionMutex.withPermit:
-        defer:
-          val current = state.get.run
+        state.get.flatMap: current =>
           current.zip match
             case Some(zip) =>
               // Another fiber promoted while we were waiting on the mutex.
               // Just bump refCount against their ZipFile.
-              state.update(s => s.copy(refCount = s.refCount + 1)).run
-              zip
+              state.update(s => s.copy(refCount = s.refCount + 1)).as(zip)
             case None =>
-              val newZip = ZIO.attemptBlockingIO(ZipFile(file)).orDie.run
-              state.update(s => s.copy(refCount = s.refCount + 1, zip = Some(newZip))).run
-              newZip
+              for
+                newZip <- ZIO.attemptBlockingIO(ZipFile(file)).orDie
+                _      <- state.update(s => s.copy(refCount = s.refCount + 1, zip = Some(newZip)))
+              yield newZip
 
     /** True if currently warm (open `ZipFile` resident). For diagnostics. */
     def isWarm: UIO[Boolean] =
@@ -489,25 +478,20 @@ object JarCache:
      * we've swapped `state.zip` to `None`.
      */
     private[zio_mavencentral] def tryDemote(now: Long, idleTtlNanos: Long, label: String): UIO[Boolean] =
-      defer:
-        val isIdle = (now - lastAccess.get.run) > idleTtlNanos
-        if !isIdle then false
-        else
-          val taken =
-            state.modify: s =>
-              if s.refCount == 0 && s.zip.isDefined then (s.zip, s.copy(zip = None))
-              else (None, s)
-            .run
-          taken match
-            case Some(zip) =>
-              ZIO.logAnnotate(
-                LogAnnotation("label", label),
-                LogAnnotation("gav", gav.toString),
-              )(ZIO.logInfo("Demoting jar to cold")).run
-              ZIO.attemptBlockingIO(zip.close()).ignoreLogged.run
-              true
-            case None =>
-              false
+      for
+        isIdle <- lastAccess.get.map(now - _ > idleTtlNanos)
+        taken  <- if !isIdle then ZIO.none
+                  else
+                    state.modify: s =>
+                      if s.refCount == 0 && s.zip.isDefined then (s.zip, s.copy(zip = None))
+                      else (None, s)
+        _      <- ZIO.foreachDiscard(taken): zip =>
+                    ZIO.logAnnotate(
+                      LogAnnotation("label", label),
+                      LogAnnotation("gav", gav.toString),
+                    )(ZIO.logInfo("Demoting jar to cold")) *>
+                      ZIO.attemptBlockingIO(zip.close()).ignoreLogged
+      yield taken.isDefined
 
     /**
      * Sweeper hook: try to evict this entry entirely (delete the on-disk
@@ -532,28 +516,25 @@ object JarCache:
      *     the map itself).
      */
     private[zio_mavencentral] def tryEvict(now: Long, idleTtlNanos: Long, label: String): UIO[Boolean] =
-      defer:
-        val isIdle = (now - lastAccess.get.run) > idleTtlNanos
-        if !isIdle then false
+      lastAccess.get.flatMap: last =>
+        val isIdle = (now - last) > idleTtlNanos
+        if !isIdle then ZIO.succeed(false)
         else
           // Single-flight against any promote() that's racing with us.
           // Promote takes the same mutex; we win → it sees closedFlag set
           // when it next reads and dies cleanly (the caller will re-get).
           // It wins → we re-check inside the mutex and back off.
-          promotionMutex.withPermit(
-            defer:
-              val s = state.get.run
+          promotionMutex.withPermit:
+            state.get.flatMap: s =>
               if s.refCount == 0 && s.zip.isEmpty && !closedFlag.get() then
-                closedFlag.set(true)
-                ZIO.logAnnotate(
-                  LogAnnotation("label", label),
-                  LogAnnotation("gav", gav.toString),
-                )(ZIO.logInfo("Evicting cold jar")).run
-                ZIO.attempt(file.delete()).ignoreLogged.run
-                true
+                ZIO.succeed(closedFlag.set(true)) *>
+                  ZIO.logAnnotate(
+                    LogAnnotation("label", label),
+                    LogAnnotation("gav", gav.toString),
+                  )(ZIO.logInfo("Evicting cold jar")) *>
+                  ZIO.attempt(file.delete()).ignoreLogged.as(true)
               else
-                false
-          ).run
+                ZIO.succeed(false)
 
     /**
      * Cache-shutdown hook: close any resident `ZipFile` and mark this
@@ -566,13 +547,11 @@ object JarCache:
      * same observable behavior as the previous append-only cache.
      */
     private[zio_mavencentral] def shutdown: UIO[Unit] =
-      defer:
-        closedFlag.set(true)
-        val taken =
-          state.modify: s =>
-            (s.zip, s.copy(zip = None))
-          .run
-        ZIO.foreachDiscard(taken)(zip => ZIO.attemptBlockingIO(zip.close()).ignoreLogged).run
+      for
+        _     <- ZIO.succeed(closedFlag.set(true))
+        taken <- state.modify(s => (s.zip, s.copy(zip = None)))
+        _     <- ZIO.foreachDiscard(taken)(zip => ZIO.attemptBlockingIO(zip.close()).ignoreLogged)
+      yield ()
 
   /**
    * Read-only handle to one cached jar. Logical pointer to a
@@ -745,9 +724,7 @@ object JarCache:
             case nf: NotFoundError => ZIO.fail(nf)
             case t: Throwable      => upstream(t)
 
-      defer:
-        val url = resolveUrl.run
-        MavenCentral.downloadJar(url, target).catchAll(upstream).run
+      resolveUrl.flatMap(MavenCentral.downloadJar(_, target).catchAll(upstream))
 
   /**
    * Production downloader: one streaming GET of
@@ -824,23 +801,20 @@ object JarCache:
     coldIdleTtl: Option[Duration] = None,
     sweepInterval: Duration = 1.minute,
   ): ZIO[Scope, Nothing, JarCache] =
-    defer:
+    val makeCacheDir =
       ZIO.attemptBlockingIO:
         if !cacheDir.exists() then cacheDir.mkdirs()
         ()
-      .orDie.run
+      .orDie
 
-      val jars    = ConcurrentMap.empty[GroupArtifactVersion, CacheEntry].run
-      val pending = ConcurrentMap.empty[GroupArtifactVersion, Promise[GetError, JarHandle]].run
-      val cache   = new JarCache(cacheDir, jars, pending, download, label, warmIdleTtl, coldIdleTtl)
-
+    for
+      _       <- makeCacheDir
+      jars    <- ConcurrentMap.empty[GroupArtifactVersion, CacheEntry]
+      pending <- ConcurrentMap.empty[GroupArtifactVersion, Promise[GetError, JarHandle]]
+      cache    = JarCache(cacheDir, jars, pending, download, label, warmIdleTtl, coldIdleTtl)
       // Sweeper runs for the life of the cache scope; the close-all
       // finalizer below also covers the case where the sweeper hasn't
       // had a chance to demote anything by shutdown time.
-      cache.sweep
-        .repeat(Schedule.fixed(sweepInterval))
-        .forkScoped
-        .run
-
-      ZIO.addFinalizer(cache.closeAll).run
-      cache
+      _       <- cache.sweep.repeat(Schedule.fixed(sweepInterval)).forkScoped
+      _       <- ZIO.addFinalizer(cache.closeAll)
+    yield cache
