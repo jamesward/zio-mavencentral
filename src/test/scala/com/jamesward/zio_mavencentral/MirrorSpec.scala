@@ -109,12 +109,27 @@ object MirrorSpec extends ZIOSpecDefault:
           failure(latest).exists(_.isInstanceOf[LatestUnavailable]),
         )
       },
-      test("repo1's 404 is final; GCS isn't asked") {
+      test("repo1's 404 is final when GCS doesn't have it either") {
         for
           fakes    <- ZIO.service[Fakes]
-          meta     <- withRepo()(fakes.set("gcs")(ok(metadataXml)) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          meta     <- withRepo()(mavenMetadata(ga.groupId, ga.artifactId).exit)
+          failing  <- withRepo()(fakes.set("gcs")(status(Status.ServiceUnavailable)) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
           gcsAsked <- fakes.asked("gcs")
-        yield assertTrue(failure(meta).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError]), gcsAsked.isEmpty)
+        yield assertTrue(
+          failure(meta).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError]),
+          failure(failing).exists(_.isInstanceOf[GroupIdOrArtifactIdNotFoundError]),
+          gcsAsked == Chunk("com/foo/bar/maven-metadata.xml"),
+        )
+      },
+      test("repo1's 404 for something GCS has is wrong (Maven Central never removes): GCS answers, logged") {
+        for
+          fakes  <- ZIO.service[Fakes]
+          latest <- withRepo()(fakes.set("gcs")(ok(metadataXml)) *> latestOrFail(ga))
+          output <- ZTestLogger.logOutput
+        yield assertTrue(
+          latest == Version("1.1"),
+          output.exists(_.message() == "Authoritative mirror said not found; a fallback has it"),
+        )
       },
       test("an unchanged artifact revalidates with a 304") {
         val etag  = "\"abc\""
@@ -197,7 +212,7 @@ object MirrorSpec extends ZIOSpecDefault:
       },
     ),
     suite("listings")(
-      test("repo1's HTML listing; GCS's bucket listing when repo1 fails; empty on GCS isn't 'not found'") {
+      test("repo1's HTML listing; GCS's bucket listing when repo1 fails or says it isn't there; empty on GCS isn't 'not found'") {
         val html = "<html><body>\n<a href=\"bar/\">bar/</a>\n<a href=\"baz/\">baz/</a>\n</body></html>"
         for
           fakes      <- ZIO.service[Fakes]
@@ -211,7 +226,13 @@ object MirrorSpec extends ZIOSpecDefault:
                           fakes.set("repo1")(status(Status.ServiceUnavailable)) *> fakes.set("api")((_, _) => Response.json("{}")) *> searchArtifacts(ga.groupId).exit
                         )
           absent     <- withRepo()(searchArtifacts(ga.groupId).exit)
+          // repo1 says it isn't there, but GCS lists it: repo1 is wrong.
+          wrongRepo1 <- withRepo()(
+                          fakes.set("api")((_, _) => Response.json("""{"prefixes":["maven2/com/foo/bar/"]}""")) *> searchArtifacts(ga.groupId)
+                        )
         yield assertTrue(
+          wrongRepo1.value == Seq(ArtifactId("bar")),
+          wrongRepo1.servedBy.exists(_.encode.contains("/gcs/")),
           fromRepo1.value == Seq(ArtifactId("bar"), ArtifactId("baz")),
           fromGcs.value == Seq(ArtifactId("bar"), ArtifactId("qux")),
           fromGcs.servedBy.exists(_.encode.contains("/gcs/")),

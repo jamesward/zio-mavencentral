@@ -292,15 +292,19 @@ object MavenCentral:
    * request budget for the authoritative mirror.
    *
    * Order (see [[RequestKind]]):
-   *   - `Fresh`: repo1, then GCS. If repo1 is over budget or failing, GCS answers;
+   *   - `Fresh`: repo1, then GCS. A repo1 "not found" is checked on GCS. If repo1
+   *     is over budget or failing, GCS answers;
    *     a GCS "not found" then waits briefly for repo1's budget and asks it, and
    *     fails with [[NotFoundOnFallback]] (temporary) if it still can't.
    *   - `Immutable`: GCS, then repo1 (waiting briefly for budget) when GCS doesn't
    *     have the file or fails.
    *   - `Listing`: mirrors that serve HTML listings only.
    *
-   * Only the authoritative mirror's 404 / 400 / 414 reaches the caller as a status;
-   * a fallback's is never final. A response with a status matching
+   * Only the authoritative mirror's 404 / 400 / 414 reaches the caller as a status,
+   * and only when no fallback has the path (Maven Central never removes what it
+   * published, so a fallback that has it proves repo1 wrong; logged at WARN); a
+   * fallback's is never final. A listing repo1 says isn't there is checked against
+   * the GCS bucket listing the same way. A response with a status matching
    * [[isFallbackWorthy]] (5xx / 429 / 403), an I/O error, or a timeout counts
    * against that mirror's breaker and moves on. A breaker trips when at least half
    * of its calls fail over 30 s (with at least 10 calls), probes again after 30 s,
@@ -471,21 +475,46 @@ object MavenCentral:
                 else ZIO.succeed(Right(response -> url)),
             )
 
+      /**
+       * The authoritative mirror said "not found": a fallback that has the path
+       * proves it wrong, since Maven Central never removes what it published.
+       * (On 2026-12-04 repo1 answered 404 for every path, to GitHub Actions at
+       * least, for 15 minutes.) A
+       * fallback that doesn't have it, or fails, leaves the authoritative answer.
+       */
+      private def confirmAbsent[R](send: URL => ZIO[R, Throwable, Response], path: Path, absent: (Response, URL)): ZIO[R, Nothing, (Response, URL)] =
+        askFallbacks(send, path, fallbacks).foldZIO(
+          _ => ZIO.succeed(absent),
+          {
+            case Left(_) => ZIO.succeed(absent)
+            case Right(found @ (_, url)) =>
+              ZIO.logAnnotate(LogAnnotation("mirror", url.encode), LogAnnotation("status", absent._1.status.code.toString))(
+                ZIO.logWarning("Authoritative mirror said not found; a fallback has it")) *> ZIO.succeed(found)
+          },
+        )
+
       private def run[R](send: URL => ZIO[R, Throwable, Response], path: Path, kind: RequestKind): ZIO[R, Throwable, (Response, URL)] =
         def unavailable(err: Option[Throwable]): Throwable = err.getOrElse(AllMirrorsUnavailable(path))
-        // The authoritative mirror, then fallbacks; a fallback's "not found" asks the authoritative one again.
+        // The authoritative mirror couldn't answer: fallbacks; a fallback's "not found" asks the authoritative one again.
+        def authoritativeFailed(firstErr: Option[Throwable]): ZIO[R, Throwable, (Response, URL)] =
+          askFallbacks(send, path, fallbacks).foldZIO(
+            err => ZIO.fail(unavailable(firstErr.orElse(err))),
+            {
+              case Right(ok) => ZIO.succeed(ok)
+              case Left(fallbackUrl) =>
+                // Only retry repo1 if it was skipped for budget, not if it just failed.
+                if firstErr.isDefined then ZIO.fail(NotFoundOnFallback(fallbackUrl))
+                else askAuthoritative(send, path, rateLimit.authoritativeWait).mapError(_ => NotFoundOnFallback(fallbackUrl))
+            },
+          )
+        // The authoritative mirror first; its "not found" is checked against the fallbacks.
         val authoritativeFirst =
-          askAuthoritative(send, path, Duration.Zero).catchAll: firstErr =>
-            askFallbacks(send, path, fallbacks).foldZIO(
-              err => ZIO.fail(unavailable(firstErr.orElse(err))),
-              {
-                case Right(ok) => ZIO.succeed(ok)
-                case Left(fallbackUrl) =>
-                  // Only retry repo1 if it was skipped for budget, not if it just failed.
-                  if firstErr.isDefined then ZIO.fail(NotFoundOnFallback(fallbackUrl))
-                  else askAuthoritative(send, path, rateLimit.authoritativeWait).mapError(_ => NotFoundOnFallback(fallbackUrl))
-              },
-            )
+          askAuthoritative(send, path, Duration.Zero).foldZIO(
+            authoritativeFailed,
+            (response, url) =>
+              if isAbsent(response.status) then confirmAbsent(send, path, response -> url)
+              else ZIO.succeed(response -> url),
+          )
         kind match
           case RequestKind.Fresh => authoritativeFirst
           case RequestKind.Listing =>
@@ -518,7 +547,13 @@ object MavenCentral:
       def list(path: Path, timeout: Duration): ZIO[Any, Throwable, Listed] =
         val dir = path.addTrailingSlash
         request(dir, kind = RequestKind.Listing).flatMap: (response, url) =>
-          if isAbsent(response.status) then ZIO.succeed(Listed.Absent(url))
+          if isAbsent(response.status) then
+            // Checked like metadata: a non-empty bucket listing proves repo1's "not found" wrong.
+            bucketListing(path, timeout).fold(_ => None, identity).flatMap:
+              case Some(found: Listed.Names) =>
+                ZIO.logAnnotate(LogAnnotation("mirror", found.url.encode), LogAnnotation("status", response.status.code.toString))(
+                  ZIO.logWarning("Authoritative mirror said not found; a fallback has it")).as(found)
+              case _ => ZIO.succeed(Listed.Absent(url))
           else if response.status.isSuccess then
             responseToNames(response).map(Listed.Names(_, response.header(Header.LastModified).map(_.value), url))
           else ZIO.fail(temporaryOrUnknown(response))
