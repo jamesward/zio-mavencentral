@@ -58,7 +58,8 @@ mirrors) and serves paths chosen by an app's anonymous clients (`GavCacheMiddlew
 - `GavCacheMiddleware.stableEtag` percent-encodes each path segment: zio-http hands handlers decoded
   segments and writes header values as they are, so a raw segment would add response headers.
 
-Still open (details are in the repository's draft security advisory, not here): no cap on bytes a
+Still open (details aren't published in this public repository; the 2026-12 maintenance report
+has them): no cap on bytes a
 jar entry decompresses to, on extracted bytes and entry count, or on download size and duration;
 an unbounded `JarCache`; `GavCacheMiddleware` treating any 4+-segment path as an immutable GAV;
 malformed upstream XML surfacing as a defect; per-request cost of large directory listings; and the
