@@ -39,7 +39,7 @@ Extract the Skills with `./sbta extractSkillsJars` (into `.kiro/skills/`) and re
   `NotFoundOnFallback`. It passes in CI; there, treat the PR's CI as the authority for that test.
 - In Claude Code cloud sessions repo1.maven.org can also answer every request with HTTP 429, and then
   more of `MavenCentralSpec` fails (`TemporaryServerError: 429: 429` or `NotFoundOnFallback`):
-  `isModifiedSince groupId`, `artifactExists`, `downloadAndExtractZip*`, and `MavenCentralRepo falls
+  `isModifiedSince groupId`, `artifactExists`, `javadocUri`, `downloadAndExtractZip*`, and `MavenCentralRepo falls
   over from a bad mirror to a working one`. The test log then shows `url=https://repo1.maven.org/...
   status_code=429` lines (the limit is intermittent, so a single curl can still get 200). If they fail
   the same way on the unchanged default branch, treat the PR's CI as the authority for those tests too.
