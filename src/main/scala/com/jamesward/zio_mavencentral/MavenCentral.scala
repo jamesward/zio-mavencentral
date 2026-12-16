@@ -785,13 +785,16 @@ object MavenCentral:
 
   // Extract a downloaded zip file to a destination directory using java.util.zip.ZipFile
   // (random access, avoids the concurrency issues of streaming unarchivers under load).
-  private def extractZipFile(zipPath: java.nio.file.Path, destination: File): ZIO[Any, Throwable, Set[String]] =
+  // Entry names come from the archive's publisher: an entry that would land outside
+  // `destination` (`../x`, an absolute path) fails the extraction (zip slip).
+  private[zio_mavencentral] def extractZipFile(zipPath: java.nio.file.Path, destination: File): ZIO[Any, Throwable, Set[String]] =
     ZIO.scoped:
       ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(java.util.zip.ZipFile(zipPath.toFile))).flatMap: zipFile =>
         ZIO.attemptBlockingIO:
           import scala.jdk.CollectionConverters.*
+          val root = destination.toPath.toAbsolutePath.normalize
           zipFile.entries().nn.asScala.foldLeft(Set.empty[String]): (acc, entry) =>
-            val targetPath = destination.toPath.resolve(entry.getName)
+            val targetPath = entryTarget(root, entry.getName.nn)
             if entry.isDirectory then
               Files.createDirectories(targetPath)
               acc
@@ -800,6 +803,15 @@ object MavenCentral:
               val is = zipFile.getInputStream(entry).nn
               try Files.copy(is, targetPath) finally is.close()
               acc + entry.getName.nn
+
+  // Where a zip entry named `name` extracts to under `root` (absolute and normalized),
+  // failing for a name that escapes `root` or isn't a valid path.
+  private def entryTarget(root: java.nio.file.Path, name: String): java.nio.file.Path =
+    val target =
+      try root.resolve(name).nn.normalize.nn
+      catch case e: java.nio.file.InvalidPathException => throw java.util.zip.ZipException(s"Invalid zip entry name: ${e.getMessage}")
+    if !target.startsWith(root) then throw java.util.zip.ZipException(s"Zip entry outside the destination: $name")
+    target
 
   /**
    * Download a jar (or any binary blob) from `source` to `target`, returning

@@ -44,6 +44,26 @@ Extract the Skills with `./sbta extractSkillsJars` (into `.kiro/skills/`) and re
   status_code=429` lines (the limit is intermittent, so a single curl can still get 200). If they fail
   the same way on the unchanged default branch, treat the PR's CI as the authority for those tests too.
 
+## Hostile input
+
+The library reads content its users don't control (artifacts and metadata from Maven Central and its
+mirrors) and serves paths chosen by an app's anonymous clients (`GavCacheMiddleware`, the GAV
+`PathCodec`s, `JarCache`). The first adversarial review (2026-12) fixed three of these; keep them:
+
+- `extractZipFile` resolves each entry under the normalized destination and fails with a
+  `ZipException` for an entry that escapes it (`../`, absolute names) or isn't a valid path
+  (`ExtractZipSpec`).
+- `JarCache.jarFileName` is injective (each coordinate escapes `%`, `_` and `/`), so two GAVs never
+  share a cached file, and a failed fetch for one can't delete another's jar.
+- `GavCacheMiddleware.stableEtag` percent-encodes each path segment: zio-http hands handlers decoded
+  segments and writes header values as they are, so a raw segment would add response headers.
+
+Still open (details are in the repository's draft security advisory, not here): no cap on bytes a
+jar entry decompresses to, on extracted bytes and entry count, or on download size and duration;
+an unbounded `JarCache`; `GavCacheMiddleware` treating any 4+-segment path as an immutable GAV;
+malformed upstream XML surfacing as a defect; per-request cost of large directory listings; and the
+shared repo1 rate limit having no per-client fairness.
+
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run on a schedule by the factory.
