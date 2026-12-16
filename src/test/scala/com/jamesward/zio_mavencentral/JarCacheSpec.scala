@@ -156,6 +156,32 @@ object JarCacheSpec extends ZIOSpecDefault:
 
   def spec = suite("JarCache")(
 
+    test("GAVs whose coordinates differ only in where `_` and `/` fall get different files") {
+      // `com.example/foo_2.13/1.0` and `com.example_foo/2.13/1.0` both used
+      // to map to `com.example_foo_2.13_1.0.jar`, so a request for a GAV
+      // that doesn't exist deleted the other GAV's cached jar.
+      val real    = gav("com.example", "foo_2.13", "1.0")
+      val clash   = gav("com.example_foo", "2.13", "1.0")
+      val escaped = gav("a%5F", "b", "1")
+      val body = ZIO.scoped:
+        for
+          callCount <- Ref.make(Map.empty[GroupArtifactVersion, Int])
+          tmp       <- tempDir("jar-cache-collision-test")
+          cache     <- JarCache.make(tmp, fakeDownloader(g => Option.when(g == real)(sampleEntries), callCount))
+          handle    <- cache.get(real)
+          missing   <- cache.get(clash).either
+          stillOn   <- ZIO.attempt(File(tmp, JarCache.jarFileName(real)).exists()).orDie
+          read      <- handle.readEntry("index.html").map(String(_, StandardCharsets.UTF_8))
+        yield assertTrue(
+          JarCache.jarFileName(real) != JarCache.jarFileName(clash),
+          JarCache.jarFileName(escaped) != JarCache.jarFileName(gav("a_", "b", "1")),
+          missing.isLeft,
+          stillOn,
+          read == "<html>index</html>",
+        )
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
     test("get downloads, opens, and reads entries via random access") {
       val body = ZIO.scoped:
         withCache: (cache, _) =>

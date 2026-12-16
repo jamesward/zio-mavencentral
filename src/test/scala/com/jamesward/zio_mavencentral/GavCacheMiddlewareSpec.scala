@@ -13,7 +13,36 @@ object GavCacheMiddlewareSpec extends ZIOSpecDefault:
 
   private val sampleResponse = Response.text("hello").status(Status.Ok)
 
+  // Sends `GET <rawPath>` (as written, not re-encoded) with `If-None-Match: *` to a real
+  // server running the aspects, and returns the raw response head.
+  private def rawResponseHead(rawPath: String): ZIO[Server, Throwable, String] =
+    val routes = Routes(Method.GET / trailing -> Handler.fromResponse(sampleResponse)) @@
+      GavCacheMiddleware.notModified() @@ GavCacheMiddleware.cacheHeaders()
+    for
+      port <- Server.install(routes)
+      head <- ZIO.attemptBlockingIO:
+                val socket = java.net.Socket("127.0.0.1", port)
+                try
+                  socket.setSoTimeout(5000)
+                  val out = socket.getOutputStream.nn
+                  out.write(s"GET $rawPath HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII))
+                  out.flush()
+                  val text = String(socket.getInputStream.nn.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1)
+                  text.split("\r\n\r\n", 2).head
+                finally socket.close()
+    yield head
+
   def spec = suite("GavCacheMiddleware")(
+
+    test("a percent-encoded CR LF in the path can't add a response header") {
+      rawResponseHead("/g/a/1/x%0D%0AX-Injected:%20yes").map: head =>
+        val lines = head.split("\r\n").toList
+        assertTrue(
+          lines.headOption.exists(_.contains("304")),
+          !lines.exists(_.toLowerCase.nn.startsWith("x-injected")),
+          lines.exists(_.toLowerCase.nn.startsWith("etag:")),
+        )
+    }.provide(Server.defaultWithPort(0)),
 
     suite("gavFromPath")(
       test("parses a 3-segment path") {
