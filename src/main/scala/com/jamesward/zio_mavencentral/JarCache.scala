@@ -682,11 +682,15 @@ object JarCache:
           .orDie
 
   /**
-   * Map a GAV to a flat filename. Slashes in `gav.toString` would collide
-   * with directory paths; replace them so all jars live under one dir.
+   * Map a GAV to a flat filename, so all jars live under one dir. The
+   * mapping is injective: each coordinate has `%`, `_` and `/` escaped
+   * and the coordinates are joined with `_`, so two different GAVs
+   * (`a/b_c/1` and `a_b/c/1`) never share a file. A shared file would
+   * let a request for one GAV delete or overwrite another's cached jar.
    */
   private[zio_mavencentral] def jarFileName(gav: GroupArtifactVersion): String =
-    s"${gav.toString.replace('/', '_')}.jar"
+    def escape(s: String): String = s.replace("%", "%25").nn.replace("_", "%5F").nn.replace("/", "%2F").nn
+    Seq(gav.groupId.toString, gav.artifactId.toString, gav.version.toString).map(escape).mkString("", "_", ".jar")
 
   /**
    * Concrete downloader: resolves `gav` → URL via `MavenCentral.javadocUri`

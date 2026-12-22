@@ -64,9 +64,15 @@ object GavCacheMiddleware:
    * Path-derived weak `ETag`. Stable across server restarts — depends only
    * on the URL, not on the underlying jar's bytes — which is correct for
    * GAV-versioned content because the bytes themselves are immutable.
+   *
+   * Each segment is percent-encoded: the server hands handlers decoded
+   * segments, and zio-http writes header values as they are, so a raw
+   * segment would let a request path (`%0D%0A`, `%22`) add response headers.
    */
   def stableEtag(request: Request): Header.ETag =
-    Header.ETag.Weak(request.path.toString)
+    val segments = request.path.segments.map(java.net.URLEncoder.encode(_, java.nio.charset.StandardCharsets.UTF_8).nn)
+    val prefix   = if request.path.hasLeadingSlash then "/" else ""
+    Header.ETag.Weak(segments.mkString(prefix, "/", ""))
 
   /**
    * Pinned `Last-Modified: 1970-01-01T00:00Z` header. Stable across server
