@@ -48,6 +48,8 @@ object JarCacheSpec extends ZIOSpecDefault:
           .flatMap(entries => ZIO.attemptBlockingIO(writeJar(target, entries)).orDie)
           .as(JarMeta(None, None))
 
+  private val maxRead = 1 << 20
+
   private val gavA = gav("g", "a", "1")
   private val gavB = gav("g", "b", "1")
   private val gavMissing = gav("g", "missing", "1")
@@ -151,6 +153,30 @@ object JarCacheSpec extends ZIOSpecDefault:
       result    <- body(cache, callCount)
     yield result
 
+  /** A cache with `limits` over [[fixtures]] (or `entriesFor`). */
+  private def withLimits[E, A](limits: JarCache.Limits, entriesFor: GroupArtifactVersion => Option[Map[String, Array[Byte]]] = fixtures)(
+    body: (JarCache, Ref[Map[GroupArtifactVersion, Int]], File) => ZIO[Client & MavenCentral.MavenCentralRepo & Scope, E, A],
+  ): ZIO[Client & MavenCentral.MavenCentralRepo & Scope, E, A] =
+    for
+      callCount <- Ref.make(Map.empty[GroupArtifactVersion, Int])
+      tmp       <- tempDir("jar-cache-limits")
+      cache     <- JarCache.make(tmp, fakeDownloader(entriesFor, callCount), limits = limits)
+      result    <- body(cache, callCount, tmp)
+    yield result
+
+  /** `count` entries with 200-character names: a central directory of ~250 bytes each. */
+  private def manyEntries(count: Int): Map[String, Array[Byte]] =
+    (0 until count).map(i => s"${"n" * 190}-$i.html" -> Array[Byte](1)).toMap
+
+  /** Rewrites, in a jar's central directory, the uncompressed size recorded for every
+   *  entry to `size`, the way a publisher can: `ZipFile` reports it, but inflates past it. */
+  private def recordSize(jar: File, size: Int): Unit =
+    val bytes = Files.readAllBytes(jar.toPath).nn
+    val buf   = java.nio.ByteBuffer.wrap(bytes).nn.order(java.nio.ByteOrder.LITTLE_ENDIAN).nn
+    (0 to bytes.length - 46).filter(i => buf.getInt(i) == 0x02014b50).foreach(i => buf.putInt(i + 24, size))
+    Files.write(jar.toPath, bytes)
+    ()
+
   private def downloads(callCount: Ref[Map[GroupArtifactVersion, Int]], gav: GroupArtifactVersion): UIO[Int] =
     callCount.get.map(_.getOrElse(gav, 0))
 
@@ -171,7 +197,7 @@ object JarCacheSpec extends ZIOSpecDefault:
           handle    <- cache.get(real)
           missing   <- cache.get(clash).either
           stillOn   <- ZIO.attempt(File(tmp, JarCache.jarFileName(real)).exists()).orDie
-          read      <- handle.readEntry("index.html").map(String(_, StandardCharsets.UTF_8))
+          read      <- handle.readEntry("index.html", maxRead).map(String(_, StandardCharsets.UTF_8))
         yield assertTrue(
           JarCache.jarFileName(real) != JarCache.jarFileName(clash),
           JarCache.jarFileName(escaped) != JarCache.jarFileName(gav("a_", "b", "1")),
@@ -189,7 +215,7 @@ object JarCacheSpec extends ZIOSpecDefault:
             handle    <- cache.get(gavA)
             hasFoo    <- handle.hasEntry("pkg/Foo.html")
             hasNope   <- handle.hasEntry("nope")
-            fooString <- handle.readEntryString("pkg/Foo.html")
+            fooString <- handle.readEntryString("pkg/Foo.html", maxRead)
           yield assertTrue(
             handle.gav == gavA,
             hasFoo,
@@ -248,7 +274,7 @@ object JarCacheSpec extends ZIOSpecDefault:
         withCache: (cache, _) =>
           for
             handle <- cache.get(gavA)
-            result <- handle.readEntry("does-not-exist.html").either
+            result <- handle.readEntry("does-not-exist.html", maxRead).either
           yield assertTrue(result.left.toOption.contains(JarCache.JarEntryNotFound(gavA, "does-not-exist.html")))
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
@@ -437,7 +463,7 @@ object JarCacheSpec extends ZIOSpecDefault:
           callCount  <- Ref.make(Map.empty[GroupArtifactVersion, Int])
           tmp        <- tempDir("jar-cache-close-test")
           handle     <- ZIO.scoped(JarCache.make(tmp, fakeDownloader(fixtures, callCount)).flatMap(_.get(gavA)))
-          readResult <- handle.readEntry("pkg/Foo.html").exit
+          readResult <- handle.readEntry("pkg/Foo.html", maxRead).exit
         yield assertTrue(readResult.isFailure)
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
@@ -482,7 +508,7 @@ object JarCacheSpec extends ZIOSpecDefault:
             warmAfterIdle   <- cache.warmCount
             // Touch the entry: should re-promote without invoking the
             // downloader again.
-            foo             <- handle.readEntryString("pkg/Foo.html")
+            foo             <- handle.readEntryString("pkg/Foo.html", maxRead)
             warmAfterAccess <- cache.warmCount
             n               <- downloads(callCount, gavA)
           yield assertTrue(
@@ -558,7 +584,7 @@ object JarCacheSpec extends ZIOSpecDefault:
             downloads1 <- downloads(callCount, gavA)
             // Touch the entry; it must still be the same cached entry
             // (no re-download).
-            foo        <- handle.readEntryString("pkg/Foo.html")
+            foo        <- handle.readEntryString("pkg/Foo.html", maxRead)
             downloads2 <- downloads(callCount, gavA)
           yield assertTrue(
             sized == 1,         // entry still in the cache
@@ -637,7 +663,7 @@ object JarCacheSpec extends ZIOSpecDefault:
           for
             handle     <- cache.get(gavA)
             _          <- ZIO.sleep(500.millis) // long enough for warm-then-cold-then-evict
-            readResult <- handle.readEntry("pkg/Foo.html").exit
+            readResult <- handle.readEntry("pkg/Foo.html", maxRead).exit
           yield assertTrue(
             readResult.isFailure, // defect from `acquire`
           )
@@ -701,6 +727,144 @@ object JarCacheSpec extends ZIOSpecDefault:
           n == JarCache.corruptRetries + 1,
           cached,
         )
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("readEntry with a limit stops at it, whatever size the jar records for the entry") {
+      val big  = Array.fill[Byte](2 << 20)(0)
+      val lyingDownloader: (GroupArtifactVersion, File) => ZIO[Client, NotFoundError, JarMeta] =
+        (_, target) =>
+          ZIO.attemptBlockingIO { writeJar(target, Map("big.bin" -> big, "small.txt" -> "hi".getBytes(StandardCharsets.UTF_8))); recordSize(target, 2) }.orDie
+            .as(JarMeta(None, None))
+      val body = ZIO.scoped:
+        for
+          tmp     <- tempDir("jar-cache-lying-size")
+          cache   <- JarCache.make(tmp, lyingDownloader)
+          handle  <- cache.get(gavA)
+          claimed <- handle.entrySize("big.bin")
+          capped  <- handle.readEntry("big.bin", maxRead).either
+          small   <- handle.readEntryString("small.txt", maxRead)
+        yield assertTrue(
+          claimed.contains(2L),
+          capped.left.toOption.exists(_.isInstanceOf[JarCache.UpstreamCorruptError]),
+          small == "hi",
+        )
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("readEntry with a limit: compressed data that doesn't inflate is UpstreamCorruptError, not a defect") {
+      val garbled: (GroupArtifactVersion, File) => ZIO[Client, NotFoundError, JarMeta] =
+        (_, target) =>
+          ZIO.attemptBlockingIO:
+            writeJar(target, Map("a.txt" -> Array.tabulate[Byte](10_000)(i => (i % 7).toByte)))
+            val bytes = Files.readAllBytes(target.toPath).nn
+            // Local header (30 bytes) + "a.txt": the deflate data starts here.
+            (35 until 60).foreach(i => bytes(i) = 0xff.toByte)
+            Files.write(target.toPath, bytes)
+          .orDie.as(JarMeta(None, None))
+      val body = ZIO.scoped:
+        for
+          tmp    <- tempDir("jar-cache-garbled")
+          cache  <- JarCache.make(tmp, garbled)
+          result <- cache.get(gavA).flatMap(_.readEntry("a.txt", maxRead)).exit
+        yield assertTrue(result.causeOption.exists(c => c.dieOption.isEmpty && c.failureOption.exists(_.isInstanceOf[JarCache.UpstreamCorruptError])))
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("readEntry with a limit fails at once for an entry that records more than it") {
+      val body = ZIO.scoped:
+        withLimits(JarCache.Limits(), _ => Some(Map("big.bin" -> Array.fill[Byte](4096)(0)))): (cache, _, _) =>
+          cache.get(gavA).flatMap(_.readEntry("big.bin", 1024).either).map: result =>
+            assertTrue(result.left.toOption.exists {
+              case JarCache.UpstreamCorruptError(_, _, reason) => reason.contains("records 4096 bytes")
+              case _                                           => false
+            })
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("a jar whose central directory is over the limit is refused before it is opened, and not retried") {
+      val body = ZIO.scoped:
+        withLimits(JarCache.Limits(zip = MavenCentral.ZipLimits(maxCentralDirectoryBytes = 100_000)), _ => Some(manyEntries(1000))): (cache, calls, tmp) =>
+          for
+            result <- cache.get(gavA).either
+            n      <- downloads(calls, gavA)
+            left   <- ZIO.attemptBlockingIO(File(tmp, JarCache.jarFileName(gavA)).exists()).orDie
+            cached <- cache.contains(gavA)
+          yield assertTrue(
+            result.left.toOption.exists {
+              case JarCache.UpstreamCorruptError(_, _, reason) => reason.contains("central directory")
+              case _                                           => false
+            },
+            n == 1,
+            !left,
+            !cached,
+          )
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("a jar with more entries than the limit is refused") {
+      val body = ZIO.scoped:
+        withLimits(JarCache.Limits(zip = MavenCentral.ZipLimits(maxEntries = 100)), _ => Some(manyEntries(101))): (cache, _, _) =>
+          cache.get(gavA).either.map: result =>
+            assertTrue(result.left.toOption.exists {
+              case JarCache.UpstreamCorruptError(_, _, reason) => reason.contains("101 entries")
+              case _                                           => false
+            })
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("past maxJars, the least recently used jar is evicted from the map and the disk") {
+      val gavC = gav("g", "c", "1")
+      val body = ZIO.scoped:
+        withLimits(JarCache.Limits(maxJars = 2)): (cache, _, tmp) =>
+          for
+            _      <- cache.get(gavA)
+            _      <- cache.get(gavB).delay(5.millis)
+            _      <- cache.get(gavA).delay(5.millis) // A is now more recent than B
+            _      <- cache.get(gavC).delay(5.millis)
+            size   <- cache.size
+            hasA   <- cache.contains(gavA)
+            hasB   <- cache.contains(gavB)
+            hasC   <- cache.contains(gavC)
+            bOnDisk <- ZIO.attemptBlockingIO(File(tmp, JarCache.jarFileName(gavB)).exists()).orDie
+          yield assertTrue(size == 2, hasA, !hasB, hasC, !bOnDisk)
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("past maxDiskBytes, least recently used jars are evicted until the rest fit") {
+      val gavC = gav("g", "c", "1")
+      val body = ZIO.scoped:
+        for
+          probe  <- tempDir("jar-size")
+          jar     = File(probe, "x.jar")
+          _      <- ZIO.attemptBlockingIO(writeJar(jar, sampleEntries)).orDie
+          oneJar <- ZIO.attemptBlockingIO(jar.length()).orDie
+          result <- withLimits(JarCache.Limits(maxDiskBytes = oneJar * 2)): (cache, _, _) =>
+                      for
+                        _     <- cache.get(gavA)
+                        _     <- cache.get(gavB).delay(5.millis)
+                        _     <- cache.get(gavC).delay(5.millis)
+                        size  <- cache.size
+                        bytes <- cache.totalBytes
+                        hasA  <- cache.contains(gavA)
+                      yield assertTrue(size == 2, bytes <= oneJar * 2, !hasA)
+        yield result
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("past maxWarmBytes, least recently used warm jars are demoted, also when a cold one is promoted") {
+      val body = ZIO.scoped:
+        withLimits(JarCache.Limits(maxWarmBytes = 1)): (cache, calls, _) =>
+          for
+            a          <- cache.get(gavA)
+            _          <- a.hasEntry("index.html")
+            b          <- cache.get(gavB).delay(5.millis)
+            afterB     <- cache.warmCount
+            _          <- a.hasEntry("index.html").delay(5.millis) // promotes A again, demoting B
+            afterA     <- cache.warmCount
+            bytes      <- b.readEntryString("pkg/Foo.html", maxRead) // B still reads (promoted again)
+            downloadsA <- downloads(calls, gavA)
+          yield assertTrue(afterB == 1, afterA == 1, bytes == "<html>Foo</html>", downloadsA == 1)
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
 
