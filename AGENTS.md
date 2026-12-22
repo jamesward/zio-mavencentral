@@ -48,7 +48,9 @@ Extract the Skills with `./sbta extractSkillsJars` (into `.kiro/skills/`) and re
 
 The library reads content its users don't control (artifacts and metadata from Maven Central and its
 mirrors) and serves paths chosen by an app's anonymous clients (`GavCacheMiddleware`, the GAV
-`PathCodec`s, `JarCache`). The first adversarial review (2026-12) fixed three of these; keep them:
+`PathCodec`s, `JarCache`). Its main consumer, javadocs.dev, runs on one 1 GB dyno (400 MB heap) with
+`-XX:+ExitOnOutOfMemoryError` and a 30 s router timeout, so unbounded memory there is a restart on
+demand. The adversarial reviews (2026-12) set these; keep them:
 
 - `extractZipFile` resolves each entry under the normalized destination and fails with a
   `ZipException` for an entry that escapes it (`../`, absolute names) or isn't a valid path
@@ -57,13 +59,45 @@ mirrors) and serves paths chosen by an app's anonymous clients (`GavCacheMiddlew
   share a cached file, and a failed fetch for one can't delete another's jar.
 - `GavCacheMiddleware.stableEtag` percent-encodes each path segment: zio-http hands handlers decoded
   segments and writes header values as they are, so a raw segment would add response headers.
+- Every limit fails typed (`MavenCentral.LimitExceeded`, `MalformedResponse`; in a `JarCache`
+  `UpstreamCorruptError`, not retried, or `UpstreamUnavailableError` for time), never as a defect.
+  Defaults are a few times the largest real artifacts (`aws-java-sdk-osgi` 1.12.780: a 460 MB
+  javadoc jar inflating to 3.9 GB with a 522 MB entry; a sources jar with 155,882 entries and a
+  20 MB central directory), and the README's "Limits" table lists them for users:
+  - Responses read into memory (`MavenCentralRepo.request`, GCS listing pages) stop at
+    `custom(maxBodyBytes)`, 16 MiB (largest real listing ~2.5 MB): a `Content-Length` over it fails
+    before reading, a body that runs past it when it does. `LimitExceeded` doesn't trip a breaker.
+  - Downloads to disk (`downloadJar`, `downloadAndExtractZip`, `JarCache.mavenCentralDownloader`,
+    `httpDownloader`) take `DownloadLimits`: `maxBytes` 1 GiB (also checked against
+    `Content-Length` first), `maxDuration` 10 minutes for the whole transfer (the 30 s
+    `idleTimeout` alone let a slow, steady body run forever).
+  - Zips take `ZipLimits`: `maxCentralDirectoryBytes` 64 MiB and `maxEntries` 1,000,000, checked by
+    `Zips.checkCentralDirectory` from every end record (and ZIP64 record) in the last 64 KB before
+    `ZipFile` reads the central directory whole into the heap (a jar that is mostly central
+    directory would otherwise allocate its size on open), and again with `ZipFile.size()` (end
+    records can understate the count). Extraction also counts inflated bytes, not recorded sizes:
+    `maxEntryBytes` 1 GiB, `maxExtractedBytes` 8 GiB and `maxExpansionRatio` 100 (real jars inflate
+    7 to 10 times, a deflate bomb ~1,000).
+  - `JarCache.Limits`: `maxJars` 10,000, `maxDiskBytes` 4 GiB (least recently used idle jars
+    evicted after each fetch), `maxWarmBytes` 128 MiB of central directories in warm `ZipFile`s
+    (least recently used idle ones demoted after each fetch and each promotion), `zip` as above. A
+    `get` hit counts as a use. Jars in use are never evicted or demoted.
+  - `JarHandle.readEntry(path, maxBytes)` / `readEntryString(path, maxBytes)` count inflated bytes
+    (an entry inflates past the size the central directory records); too big, or data that doesn't
+    inflate, is `UpstreamCorruptError`. The one-argument forms are deprecated since 0.21.0 (remove
+    in a later release); `streamEntry` is unbounded by design, callers `take`.
+  - Upstream XML goes through `MavenCentral.parseXml`: scala-xml's safe parser settings (no
+    DOCTYPE), `maxXmlDepth` 100 (JDK 25's own secure-processing default, pinned for older JDKs);
+    anything that doesn't parse is `MalformedResponse` (`latestOrFail`: `LatestUnavailable`).
+  - Directory listings parse in linear time (`listedDirectory`, no regex; a `Chunk`, not `List`
+    appends: 100,000 entries took over a minute of CPU before).
+- `GavCacheMiddleware.isImmutableAssetPath` needs the first three segments to be coordinates Maven
+  Central could hold (`isGroupId`, `isArtifactId`, `isVersion`), and both aspects take an
+  `isImmutable` so an app keeps its own 4+-segment routes out. Don't tighten `gavFromPath` the
+  same way: javadocs.dev's guard budgets the jar fetches it names.
 
-Still open (details aren't published in this public repository; the 2026-12 maintenance report
-has them): no cap on bytes a
-jar entry decompresses to, on extracted bytes and entry count, or on download size and duration;
-an unbounded `JarCache`; `GavCacheMiddleware` treating any 4+-segment path as an immutable GAV;
-malformed upstream XML surfacing as a defect; per-request cost of large directory listings; and the
-shared repo1 rate limit having no per-client fairness.
+Still open (details aren't published in this public repository): per-client fairness of the shared
+repo1 rate limit (it belongs in the app's guard, not here), and jar entry streaming.
 
 ## Maintenance routine
 

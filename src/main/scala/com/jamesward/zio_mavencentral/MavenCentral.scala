@@ -18,7 +18,6 @@ import java.nio.file.Files
 import java.time.ZonedDateTime
 import java.util.Base64
 import scala.annotation.{targetName, unused}
-import scala.util.matching.Regex
 import scala.xml.Elem
 
 object MavenCentral:
@@ -200,20 +199,69 @@ object MavenCentral:
     val withVersion = artifactAndVersion.flatMap(_.maybeVersion).fold(withArtifact)(withArtifact / _)
     withVersion
 
-  private val filenameExtractor: Regex = """.*<a href="([^"]+)".*""".r
+  private val hrefStart = "<a href=\""
 
-  private def lineExtractor(names: Seq[String], line: String): Seq[String] =
-    line match
-      case filenameExtractor(line) if line.endsWith("/") && !line.startsWith("..") =>
-        names :+ line.stripSuffix("/")
-      case _ =>
-        names
+  /** The subdirectory a listing line links to: the last `<a href="name/">` on the line,
+   *  found without a regex (the line is upstream's) and not the parent (`../`). */
+  private[zio_mavencentral] def listedDirectory(line: String): Option[String] =
+    val start = line.lastIndexOf(hrefStart)
+    if start < 0 then None
+    else
+      val from = start + hrefStart.length
+      val end  = line.indexOf('"', from)
+      if end <= from then None
+      else
+        val href = line.substring(from, end).nn
+        Option.when(href.endsWith("/") && !href.startsWith(".."))(href.stripSuffix("/"))
 
+  // Collected into a Chunk: appending each name to a List was quadratic (a 100,000-line
+  // listing took over a minute of CPU).
   private def responseToNames(response: Response): ZIO[Any, ParseError, Seq[String]] =
     response.body.asStream
       .via(ZPipeline.utf8Decode >>> ZPipeline.splitLines)
-      .runFold(Seq.empty[String])(lineExtractor)
+      .map(listedDirectory)
+      .collectSome
+      .runCollect
       .mapError(ParseError.apply)
+
+  /** `response` with its body read into memory, failing with [[LimitExceeded]] past `max`
+   *  bytes: a `Content-Length` over it before reading, a body that runs past it when it does. */
+  private[zio_mavencentral] def inMemory(response: Response, url: URL, max: Long): IO[Throwable, Response] =
+    def tooBig(bytes: Long) = LimitExceeded(s"${url.encode} is over the ${max}-byte limit for a response read into memory", bytes)
+    response.header(Header.ContentLength).map(_.length).filter(_ > max) match
+      case Some(length) => ZIO.fail(tooBig(length))
+      case None =>
+        response.body.asStream.take(max + 1).runCollect.flatMap: bytes =>
+          if bytes.size > max then ZIO.fail(tooBig(bytes.size.toLong))
+          else
+            val body = Body.fromChunk(bytes)
+            ZIO.succeed(response.copy(body = response.body.contentType.fold(body)(body.contentType)))
+
+  /** Deepest element nesting accepted in upstream XML (real POMs nest ~10 deep). The JDK's
+   *  own limit under secure processing on JDK 25; set explicitly, so older JDKs (no limit)
+   *  get it too. */
+  val maxXmlDepth: Int = 100
+
+  /**
+   * Parse upstream XML, failing with [[MalformedResponse]] (not a defect) when it
+   * doesn't parse. The parser has scala-xml's safe settings (no DOCTYPE, so no
+   * external or expanding entities) and refuses nesting deeper than [[maxXmlDepth]].
+   */
+  private[zio_mavencentral] def parseXml(body: String, url: URL): IO[MalformedResponse, Elem] =
+    ZIO.attempt:
+      val factory = javax.xml.parsers.SAXParserFactory.newInstance.nn
+      factory.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true)
+      factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+      factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+      factory.setFeature("http://xml.org/sax/features/external-general-entities", false)
+      factory.setFeature("http://xml.org/sax/features/resolve-dtd-uris", false)
+      factory.setXIncludeAware(false)
+      factory.setNamespaceAware(false)
+      val parser = factory.newSAXParser.nn
+      parser.setProperty("http://www.oracle.com/xml/jaxp/properties/maxElementDepth", maxXmlDepth.toString)
+      scala.xml.XML.withSAXParser(parser).loadString(body)
+    .mapError(t => MalformedResponse(url, Option(t.getMessage).getOrElse(t.getClass.getSimpleName.nn)))
 
   extension (client: Client.type)
     def requestWithFallback(
@@ -286,6 +334,61 @@ object MavenCentral:
   /** How many requests per second repo1 gets at most, and how long a request
    *  that needs its answer (an authoritative "not found") waits for budget. */
   final case class RateLimit(perSecond: Double = 20, burst: Int = 50, authoritativeWait: Duration = 2.seconds)
+
+  /**
+   * Upstream content over one of this library's limits: a download over
+   * [[DownloadLimits.maxBytes]], a zip over a [[ZipLimits]] limit, or a response
+   * read into memory over [[MavenCentralRepo.custom]]'s `maxBodyBytes`. Asking
+   * again gets the same bytes, so it is permanent for that content.
+   *
+   * @param bytes how many bytes were seen when the limit was hit (a declared
+   *              `Content-Length`, the bytes read so far, or a size the zip records)
+   */
+  final case class LimitExceeded(reason: String, bytes: Long) extends Exception(reason)
+
+  /** An upstream response that should be XML and isn't (or declares a DOCTYPE, which
+   *  the parser refuses, or nests deeper than [[maxXmlDepth]]). */
+  final case class MalformedResponse(url: URL, reason: String) extends Exception(s"Malformed response from ${url.encode}: $reason")
+
+  /**
+   * Limits on one download to disk ([[downloadJar]], [[downloadAndExtractZip]],
+   * [[JarCache.mavenCentralDownloader]], [[JarCache.httpDownloader]]).
+   *
+   * @param maxBytes    Most bytes written. A `Content-Length` over it fails before the
+   *                    body is read; a body that runs past it fails when it does.
+   *                    [[LimitExceeded]]; for a jar cache, [[JarCache.UpstreamCorruptError]].
+   *                    The largest javadoc / sources jars on Maven Central are ~460 MB
+   *                    (`aws-java-sdk-osgi` 1.12.780).
+   * @param maxDuration Longest a whole download may take, headers to last byte. Over it
+   *                    is an `IOException` (temporary; for a jar cache,
+   *                    [[JarCache.UpstreamUnavailableError]]).
+   */
+  final case class DownloadLimits(maxBytes: Long = 1L << 30, maxDuration: Duration = 10.minutes)
+
+  /**
+   * Limits on a zip or jar this library opens or extracts. A jar is its publisher's:
+   * its central directory (read whole into the heap by `java.util.zip.ZipFile`) and the
+   * sizes its entries inflate to are whatever the publisher wrote. Over a limit is
+   * [[LimitExceeded]] (for a jar cache, [[JarCache.UpstreamCorruptError]]).
+   *
+   * Real artifacts, for scale: `aws-java-sdk-osgi` 1.12.780's sources jar has 155,882
+   * entries and a 20 MB central directory; its javadoc jar inflates to 3.9 GB, one entry
+   * to 522 MB. Javadoc and sources jars inflate 7 to 10 times their size.
+   *
+   * @param maxEntries               Most entries.
+   * @param maxCentralDirectoryBytes Largest central directory, checked from the zip's end
+   *                                 records before `ZipFile` reads it.
+   * @param maxEntryBytes            Most bytes one entry may inflate to when extracted.
+   * @param maxExtractedBytes        Most bytes one extraction writes.
+   * @param maxExpansionRatio        Most bytes one extraction writes per byte of zip.
+   */
+  final case class ZipLimits(
+    maxEntries: Int = 1_000_000,
+    maxCentralDirectoryBytes: Long = 64L << 20,
+    maxEntryBytes: Long = 1L << 30,
+    maxExtractedBytes: Long = 8L << 30,
+    maxExpansionRatio: Int = 100,
+  )
 
   /**
    * Maven Central requests with mirror fallback, per-mirror circuit breakers, and a
@@ -368,6 +471,12 @@ object MavenCentral:
      * @param resetMin       Open-state duration before a breaker probes again.
      * @param resetMax       Cap on the open-state duration as it backs off.
      * @param breaker        When a mirror's breaker trips.
+     * @param maxBodyBytes   Largest body [[MavenCentralRepo.request]] reads into memory
+     *                       (metadata, POMs, directory listings, GCS listing pages). Over
+     *                       it fails with [[LimitExceeded]] (which doesn't count against the
+     *                       breaker) and the next mirror is asked. Maven Central's largest
+     *                       listings are ~2.5 MB (`io/github/`, `org/webjars/npm/`), its
+     *                       largest `maven-metadata.xml` files ~100 KB.
      */
     def custom(
       mirrors: List[Mirror]    = defaultMirrorSpecs,
@@ -376,6 +485,7 @@ object MavenCentral:
       resetMin: Duration       = 30.seconds,
       resetMax: Duration       = 10.minutes,
       breaker: BreakerSettings = BreakerSettings(),
+      maxBodyBytes: Long       = 16L << 20,
     ): ZLayer[Client, Nothing, MavenCentralRepo] =
       ZLayer.scoped:
         for
@@ -389,7 +499,7 @@ object MavenCentral:
           _       <- ZIO.foreachDiscard(built)(logStateChanges)
           bucket  <- TokenBucket.make(rateLimit.perSecond, rateLimit.burst)
           limited <- Ref.make(0L)
-        yield Repo(client, built, requestTimeout, rateLimit, bucket, limited)
+        yield Repo(client, built, requestTimeout, rateLimit, bucket, limited, maxBodyBytes)
 
     private def logStateChanges(live: Live): ZIO[Scope, Nothing, Unit] =
       live.breaker.stateChanges.flatMap: changes =>
@@ -420,6 +530,7 @@ object MavenCentral:
       rateLimit: RateLimit,
       bucket: TokenBucket,
       limited: Ref[Long],
+      maxBodyBytes: Long,
     ) extends MavenCentralRepo:
 
       private val authoritative = mirrors.filter(_.mirror.authoritative)
@@ -539,7 +650,7 @@ object MavenCentral:
             )
 
       def request(path: Path, method: Method, headers: Headers, content: Body, kind: RequestKind): ZIO[Any, Throwable, (Response, URL)] =
-        run(url => client.batched(Request(method = method, url = url, headers = headers, body = content)), path, kind)
+        run(url => ZIO.scoped(client(Request(method = method, url = url, headers = headers, body = content)).flatMap(inMemory(_, url, maxBodyBytes))), path, kind)
 
       def streaming(path: Path, method: Method, headers: Headers, kind: RequestKind): ZIO[Scope, Throwable, (Response, URL)] =
         run(url => client(Request(method = method, url = url, headers = headers)), path, kind)
@@ -573,13 +684,13 @@ object MavenCentral:
                 "fields" -> Chunk("prefixes,nextPageToken"),
               ) ++ token.map(t => "pageToken" -> Chunk(t)))
               val url = api.addPath(Path.decode(s"$bucket/o")).copy(queryParams = params)
-              client.batched(Request.get(url)).flatMap: response =>
+              ZIO.scoped(client(Request.get(url)).flatMap(inMemory(_, url, maxBodyBytes))).flatMap: response =>
                 if !response.status.isSuccess then ZIO.fail(temporaryOrUnknown(response))
                 else response.body.asString.map(parseBucketPage(dirPrefix))
-            def all(token: Option[String], acc: Seq[String]): ZIO[Any, Throwable, Seq[String]] =
+            def all(token: Option[String], acc: Chunk[String]): ZIO[Any, Throwable, Chunk[String]] =
               page(token).flatMap: (names, next) =>
                 next.fold(ZIO.succeed(acc ++ names))(t => all(Some(t), acc ++ names))
-            all(None, Seq.empty)
+            all(None, Chunk.empty)
               .timeoutFail(IOException(s"GCS listing of ${path.encode} took over ${timeout.render}"))(timeout)
               .flatMap: names =>
                 val url = mirrorUrl.addPath(path.addTrailingSlash)
@@ -611,11 +722,10 @@ object MavenCentral:
   // through as a fake artifact whenever Maven Central rate-limited us.
   private def versionsAtGroupPath(groupId: GroupId): ZIO[MavenCentralRepo, TemporaryServerError | Throwable, Seq[Version]] =
     val path = artifactPath(groupId) / "maven-metadata.xml"
-    Client.requestWithFallback(path, Method.GET).flatMap: (response, _) =>
+    Client.requestWithFallback(path, Method.GET).flatMap: (response, url) =>
       response.status match
         case status if status.isSuccess =>
-          response.body.asString.map: body =>
-            val xml = scala.xml.XML.loadString(body)
+          response.body.asString.flatMap(parseXml(_, url)).map: xml =>
             (xml \ "versioning" \ "versions" \ "version").map(n => Version(n.text)).toSeq
         case status if isAbsent(status) =>
           ZIO.succeed(Seq.empty[Version])
@@ -718,10 +828,10 @@ object MavenCentral:
 
   def pom(groupId: GroupId, artifactId: ArtifactId, version: Version): ZIO[MavenCentralRepo, NotFoundError | TemporaryServerError | Throwable, Elem] =
     val path = artifactPath(groupId, Some(ArtifactAndVersion(artifactId, Some(version)))) / s"$artifactId-$version.pom"
-    Client.requestWithFallback(path, Method.GET, kind = RequestKind.Immutable).flatMap: (response, _) =>
+    Client.requestWithFallback(path, Method.GET, kind = RequestKind.Immutable).flatMap: (response, url) =>
       response.status match
         case status if status.isSuccess =>
-          response.body.asString.map(scala.xml.XML.loadString)
+          response.body.asString.flatMap(parseXml(_, url))
         case status if isAbsent(status) =>
           ZIO.fail(NotFoundError(groupId, artifactId, version))
         case _ =>
@@ -746,9 +856,9 @@ object MavenCentral:
         case Status.NotModified =>
           ZIO.none
         case status if status.isSuccess =>
-          response.body.asString.map: body =>
+          response.body.asString.flatMap(parseXml(_, url)).map: xml =>
             Some(WithCacheInfo(
-              scala.xml.XML.loadString(body),
+              xml,
               response.header(Header.LastModified).map(_.value),
               response.header(Header.ETag),
               Some(url),
@@ -786,23 +896,47 @@ object MavenCentral:
   // Extract a downloaded zip file to a destination directory using java.util.zip.ZipFile
   // (random access, avoids the concurrency issues of streaming unarchivers under load).
   // Entry names come from the archive's publisher: an entry that would land outside
-  // `destination` (`../x`, an absolute path) fails the extraction (zip slip).
-  private[zio_mavencentral] def extractZipFile(zipPath: java.nio.file.Path, destination: File): ZIO[Any, Throwable, Set[String]] =
+  // `destination` (`../x`, an absolute path) fails the extraction (zip slip). So do its
+  // sizes: the central directory, the entry count and the bytes each entry inflates to
+  // are checked against `limits` (counting the bytes inflated, not trusting recorded
+  // sizes), and over one fails with `LimitExceeded`. What was extracted before a
+  // failure stays in `destination`.
+  private[zio_mavencentral] def extractZipFile(zipPath: java.nio.file.Path, destination: File, limits: ZipLimits = ZipLimits()): ZIO[Any, Throwable, Set[String]] =
+    val zip = zipPath.toFile
     ZIO.scoped:
-      ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(java.util.zip.ZipFile(zipPath.toFile))).flatMap: zipFile =>
-        ZIO.attemptBlockingIO:
-          import scala.jdk.CollectionConverters.*
-          val root = destination.toPath.toAbsolutePath.normalize
-          zipFile.entries().nn.asScala.foldLeft(Set.empty[String]): (acc, entry) =>
-            val targetPath = entryTarget(root, entry.getName.nn)
-            if entry.isDirectory then
-              Files.createDirectories(targetPath)
-              acc
-            else
-              Files.createDirectories(targetPath.getParent)
-              val is = zipFile.getInputStream(entry).nn
-              try Files.copy(is, targetPath) finally is.close()
-              acc + entry.getName.nn
+      for
+        _       <- Zips.checkCentralDirectory(zip, limits)
+        zipFile <- ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(java.util.zip.ZipFile(zip)))
+        _       <- Zips.checkEntries(zipFile, zip, limits)
+        size    <- ZIO.attemptBlockingIO(zip.length())
+        // A deflate bomb inflates ~1,000 times; real jars 7 to 10.
+        ratio    = limits.maxExpansionRatio.toLong
+        byRatio  = if ratio > 0 && size > Long.MaxValue / ratio then Long.MaxValue else size * ratio
+        budget   = math.min(limits.maxExtractedBytes, byRatio)
+        files   <- ZIO.attemptBlocking(extractEntries(zipFile, destination, limits.maxEntryBytes, budget))
+      yield files
+
+  // `ZIO.attemptBlocking`, not `...IO`: a `LimitExceeded` thrown here is a failure, not a defect.
+  private def extractEntries(zipFile: java.util.zip.ZipFile, destination: File, maxEntryBytes: Long, budget: Long): Set[String] =
+    import scala.jdk.CollectionConverters.*
+    val root = destination.toPath.toAbsolutePath.normalize
+    zipFile.entries().nn.asScala.foldLeft((Set.empty[String], 0L)): (acc, entry) =>
+      val (names, written) = acc
+      val targetPath = entryTarget(root, entry.getName.nn)
+      if entry.isDirectory then
+        Files.createDirectories(targetPath)
+        acc
+      else
+        Files.createDirectories(targetPath.getParent)
+        val remaining = budget - written
+        val is = zipFile.getInputStream(entry).nn
+        val bytes =
+          try Zips.copyAtMost(is, targetPath, math.min(maxEntryBytes, remaining), entry.getName.nn)
+          catch case e: LimitExceeded if remaining < maxEntryBytes =>
+            throw LimitExceeded(s"the zip inflates past its ${budget}-byte limit", written + e.bytes)
+          finally is.close()
+        (names + entry.getName.nn, written + bytes)
+    ._1
 
   // Where a zip entry named `name` extracts to under `root` (absolute and normalized),
   // failing for a name that escapes `root` or isn't a valid path.
@@ -860,41 +994,56 @@ object MavenCentral:
    *
    * `responseTimeout` bounds how long we wait for the response *headers*
    * (i.e. `Client.streaming` to return) — the phase where a stalled or
-   * throttled upstream connection would otherwise hang the fiber forever.
-   * It deliberately does not bound the body transfer itself, so a large
-   * but steadily-progressing download isn't cut off; a timeout here fails
-   * with an `IOException`.
+   * throttled upstream connection would otherwise hang the fiber forever;
+   * a timeout here fails with an `IOException`. `limits` bounds the whole
+   * download: more than [[DownloadLimits.maxBytes]] fails with
+   * [[LimitExceeded]] (a `Content-Length` over it before the body is read),
+   * and taking longer than [[DownloadLimits.maxDuration]] with an `IOException`.
    */
-  def downloadJar(source: URL, target: File, responseTimeout: Duration = 60.seconds): ZIO[Client, Throwable, JarMeta] =
+  def downloadJar(source: URL, target: File, responseTimeout: Duration = 60.seconds, limits: DownloadLimits = DownloadLimits()): ZIO[Client, Throwable, JarMeta] =
     ZIO.scoped:
       for
         response <- Client.streaming(Request.get(source))
                       .timeoutFail(IOException(s"Request to $source timed out after ${responseTimeout.render}"))(responseTimeout)
         _        <- ZIO.fail(temporaryOrUnknown(response)).when(response.status.isError)
-        _        <- response.body.asStream
-                      .via(ZPipeline.rechunk(64 * 1024))
-                      .run(ZSink.fromPath(target.toPath))
+        _        <- toFile(response, target, source.encode, limits.maxBytes)
       yield JarMeta(
         response.header(Header.LastModified).map(_.value),
         response.header(Header.ETag),
       )
+    .timeoutFail(IOException(s"Download of $source took over ${limits.maxDuration.render}"))(limits.maxDuration)
+
+  /** Streams `response`'s body to `target`, failing with [[LimitExceeded]] past `maxBytes`. */
+  private[zio_mavencentral] def toFile(response: Response, target: File, source: String, maxBytes: Long, body: ZStream[Any, Throwable, Byte] => ZStream[Any, Throwable, Byte] = identity): ZIO[Any, Throwable, Long] =
+    def tooBig(bytes: Long) = LimitExceeded(s"$source is over the ${maxBytes}-byte download limit", bytes)
+    response.header(Header.ContentLength).map(_.length).filter(_ > maxBytes) match
+      case Some(length) => ZIO.fail(tooBig(length))
+      case None =>
+        Zips.atMost(body(response.body.asStream), maxBytes, tooBig)
+          .via(ZPipeline.rechunk(64 * 1024))
+          .run(ZSink.fromPath(target.toPath))
 
   // Download a zip to a temporary file, extract it to `destination`, then delete the tmp file.
   // The download step returns HTTP response headers for cache metadata extraction.
-  private def downloadAndExtract(source: URL, destination: File): ZIO[Client, Throwable, (JarMeta, Set[String])] =
+  private def downloadAndExtract(source: URL, destination: File, downloadLimits: DownloadLimits, zipLimits: ZipLimits): ZIO[Client, Throwable, (JarMeta, Set[String])] =
     ZIO.scoped:
       for
         tmpFile <- ZIO.acquireRelease(
                      ZIO.attemptBlockingIO(Files.createTempFile("mvncentral-dl-", ".zip").nn.toFile)
                    )(file => ZIO.attemptBlockingIO(Files.deleteIfExists(file.toPath)).ignoreLogged)
-        meta    <- downloadJar(source, tmpFile)
-        files   <- extractZipFile(tmpFile.toPath, destination)
+        meta    <- downloadJar(source, tmpFile, limits = downloadLimits)
+        files   <- extractZipFile(tmpFile.toPath, destination, zipLimits)
       yield (meta, files)
 
-  // Download and extract a zip, returning the list of extracted files along with
-  // Maven Central cache metadata (Last-Modified / ETag) from the HTTP response.
-  def downloadAndExtractZip(source: URL, destination: File): ZIO[Client, Throwable, WithCacheInfo[Set[String]]] =
-    downloadAndExtract(source, destination).map: (meta, files) =>
+  /**
+   * Download and extract a zip, returning the list of extracted files along with
+   * Maven Central cache metadata (Last-Modified / ETag) from the HTTP response.
+   * The download is bounded by `downloadLimits` and the extraction by `zipLimits`;
+   * over a size limit fails with [[LimitExceeded]], leaving what was extracted so far
+   * in `destination`.
+   */
+  def downloadAndExtractZip(source: URL, destination: File, downloadLimits: DownloadLimits = DownloadLimits(), zipLimits: ZipLimits = ZipLimits()): ZIO[Client, Throwable, WithCacheInfo[Set[String]]] =
+    downloadAndExtract(source, destination, downloadLimits, zipLimits).map: (meta, files) =>
       WithCacheInfo(files, meta.maybeLastModified, meta.maybeEtag)
 
   /**

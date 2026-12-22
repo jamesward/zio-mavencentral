@@ -1,10 +1,10 @@
 package com.jamesward.zio_mavencentral
 
-import com.jamesward.zio_mavencentral.MavenCentral.{GroupArtifactVersion, JarMeta, MavenCentralRepo, NotFoundError}
+import com.jamesward.zio_mavencentral.MavenCentral.{DownloadLimits, GroupArtifactVersion, JarMeta, LimitExceeded, MalformedResponse, MavenCentralRepo, NotFoundError}
 import zio.*
 import zio.concurrent.ConcurrentMap
 import zio.http.{Client, Header, URL}
-import zio.stream.{ZPipeline, ZSink, ZStream}
+import zio.stream.ZStream
 
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -72,6 +72,18 @@ import java.util.zip.ZipFile
  *
  * There is no window in which the sweeper closes a `ZipFile` while an
  * in-flight read holds it.
+ *
+ * Bounds
+ * ------
+ * A jar is its publisher's, and which GAVs are asked for is up to an app's
+ * clients, so [[JarCache.Limits]] bounds the cache: a jar whose central
+ * directory or entry count is over [[JarCache.Limits.zip]] is refused (as
+ * [[JarCache.UpstreamCorruptError]]) before `ZipFile` reads it into the heap;
+ * past [[JarCache.Limits.maxJars]] jars or [[JarCache.Limits.maxDiskBytes]] on
+ * disk, the least recently used idle jars are evicted; and past
+ * [[JarCache.Limits.maxWarmBytes]] of warm central directories, the least
+ * recently used idle warm jars are demoted. A jar in use is never evicted or
+ * demoted, so the bounds can be passed while it is.
  */
 final class JarCache private (
   cacheDir: File,
@@ -81,6 +93,7 @@ final class JarCache private (
   label: String,
   warmIdleTtl: Duration,
   coldIdleTtl: Option[Duration],
+  limits: JarCache.Limits,
 ):
   /**
    * Get (or fetch-and-open) the cached jar for `gav`.
@@ -106,7 +119,7 @@ final class JarCache private (
   def get(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarCache.GetError, JarCache.JarHandle] =
     jars.get(gav).flatMap:
       case Some(entry) =>
-        ZIO.succeed(JarCache.JarHandle(entry))
+        entry.touch.as(JarCache.JarHandle(entry))
       case None =>
         for
           myPromise    <- Promise.make[JarCache.GetError, JarCache.JarHandle]
@@ -144,12 +157,9 @@ final class JarCache private (
                     // cleanly). Retry a bounded number of times on
                     // UpstreamCorruptError only — never on NotFound (a 404
                     // won't become present by retrying).
-                    fetchAndOpen(gav).retry(
-                      Schedule.recurs(JarCache.corruptRetries).whileInput[JarCache.GetError]:
-                        case _: JarCache.UpstreamCorruptError     => true
-                        case _: NotFoundError                     => false
-                        case _: JarCache.UpstreamUnavailableError => false
-                    )
+                    fetchAndOpen(gav)
+                      .retry(Schedule.recurs(JarCache.corruptRetries).whileInput[JarCache.FetchFailure](_.retry))
+                      .mapError(_.error)
       handle <- fresh.onExit(exit => pendingFetches.remove(gav) *> myPromise.done(exit))
     yield handle
 
@@ -170,7 +180,7 @@ final class JarCache private (
    * [[JarCache.UpstreamCorruptError]] so the route handler can
    * distinguish "cannot be parsed" from "doesn't exist."
    */
-  private def fetchAndOpen(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarCache.GetError, JarCache.JarHandle] =
+  private def fetchAndOpen(gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarCache.FetchFailure, JarCache.JarHandle] =
     val jarFile = File(cacheDir, JarCache.jarFileName(gav))
     for
       _                <- ZIO.logAnnotate(
@@ -182,6 +192,7 @@ final class JarCache private (
       (duration, meta) <- download(gav, jarFile)
                             .tapError(_ => ZIO.attemptBlockingIO(jarFile.delete()).ignore)
                             .timed
+                            .mapError(JarCache.FetchFailure(_, retry = false))
       sizeBytes        <- ZIO.attempt(jarFile.length()).orDie
       _                <- ZIO.logAnnotate(
                             LogAnnotation("label", label),
@@ -189,13 +200,62 @@ final class JarCache private (
                             LogAnnotation("sizeKb", (sizeBytes / 1024).toString),
                             LogAnnotation("durationMs", duration.toMillis.toString),
                           )(ZIO.logInfo("Downloaded jar"))
-      zipFile          <- openDownloaded(gav, jarFile, sizeBytes)
+      cenBytes         <- Zips.checkCentralDirectory(jarFile, limits.zip).catchAll(refuse(gav, jarFile, sizeBytes))
+      zipFile          <- openDownloaded(gav, jarFile, sizeBytes).mapError(JarCache.FetchFailure(_, retry = true))
+      _                <- Zips.checkEntries(zipFile, jarFile, limits.zip)
+                            .catchAll(e => ZIO.attemptBlockingIO(zipFile.close()).ignoreLogged *> refuse(gav, jarFile, sizeBytes)(e))
       state            <- Ref.make(JarCache.EntryState(refCount = 0, zip = Some(zipFile)))
       promotionMutex   <- Semaphore.make(1)
       lastAccess       <- Ref.make(java.lang.System.nanoTime())
-      entry             = JarCache.CacheEntry(gav, jarFile, sizeBytes, meta, state, promotionMutex, lastAccess)
+      entry             = JarCache.CacheEntry(gav, jarFile, sizeBytes, cenBytes, meta, state, promotionMutex, lastAccess, enforceWarm(gav))
       _                <- jars.put(gav, entry)
+      _                <- enforceBounds(gav)
     yield JarCache.JarHandle(entry)
+
+  // A jar over a limit: the same bytes would come again, so it isn't retried.
+  private def refuse(gav: GroupArtifactVersion, jarFile: File, sizeBytes: Long)(e: LimitExceeded): IO[JarCache.FetchFailure, Nothing] =
+    ZIO.logAnnotate(
+      LogAnnotation("label", label),
+      LogAnnotation("gav", gav.toString),
+      LogAnnotation("sizeBytes", sizeBytes.toString),
+      LogAnnotation("reason", e.reason),
+    )(ZIO.logWarning("Jar over the cache's limits")) *>
+      ZIO.attemptBlockingIO(jarFile.delete()).ignoreLogged *>
+      ZIO.fail(JarCache.FetchFailure(JarCache.UpstreamCorruptError(gav, sizeBytes, e.reason), retry = false))
+
+  /** Entries other than `keep`, least recently used first. */
+  private def leastRecentlyUsed(keep: GroupArtifactVersion): UIO[Chunk[(GroupArtifactVersion, JarCache.CacheEntry)]] =
+    jars.toChunk.flatMap: kvs =>
+      ZIO.foreach(kvs.filterNot(_._1 == keep))((gav, entry) => entry.lastAccessed.map(t => (gav, entry, t)))
+        .map(_.sortBy(_._3).map((gav, entry, _) => (gav, entry)))
+
+  /** Evicts least recently used idle jars until within [[JarCache.Limits.maxJars]] and
+   *  [[JarCache.Limits.maxDiskBytes]], then demotes warm ones per [[enforceWarm]]. */
+  private def enforceBounds(keep: GroupArtifactVersion): UIO[Unit] =
+    for
+      all    <- jars.toChunk
+      oldest <- leastRecentlyUsed(keep)
+      _      <- ZIO.foldLeft(oldest)((all.size, all.map(_._2.sizeBytes).sum)):
+                  case ((count, bytes), (gav, entry)) =>
+                    if count <= limits.maxJars && bytes <= limits.maxDiskBytes then ZIO.succeed((count, bytes))
+                    else entry.forceEvict(label).flatMap: evicted =>
+                      if evicted then jars.remove(gav).as((count - 1, bytes - entry.sizeBytes))
+                      else ZIO.succeed((count, bytes))
+      _      <- enforceWarm(keep)
+    yield ()
+
+  /** Demotes least recently used idle warm jars until their central directories
+   *  (what a warm `ZipFile` holds in the heap) are within [[JarCache.Limits.maxWarmBytes]]. */
+  private def enforceWarm(keep: GroupArtifactVersion): UIO[Unit] =
+    for
+      all    <- jars.toChunk
+      warm   <- ZIO.filter(all)(_._2.isWarm)
+      oldest <- leastRecentlyUsed(keep).flatMap(ZIO.filter(_)(_._2.isWarm))
+      _      <- ZIO.foldLeft(oldest)(warm.map(_._2.cenBytes).sum): (bytes, kv) =>
+                  val entry = kv._2
+                  if bytes <= limits.maxWarmBytes then ZIO.succeed(bytes)
+                  else entry.forceDemote(label).map(demoted => if demoted then bytes - entry.cenBytes else bytes)
+    yield ()
 
   private def openDownloaded(gav: GroupArtifactVersion, jarFile: File, sizeBytes: Long): IO[JarCache.UpstreamCorruptError, ZipFile] =
     ZIO.attemptBlockingIO(ZipFile(jarFile)).catchAll:
@@ -281,6 +341,29 @@ object JarCache:
    *  publish. */
   private[zio_mavencentral] val corruptRetries: Int = 2
 
+  /** A failed fetch, and whether downloading again could help (a transfer that
+   *  arrived mangled can; a 404 or a jar over the cache's limits can't). */
+  private[zio_mavencentral] final case class FetchFailure(error: GetError, retry: Boolean)
+
+  /**
+   * Bounds on a [[JarCache]] (see "Bounds" on the class).
+   *
+   * @param maxJars      Most jars cached (each costs ~1 KB of heap while cold).
+   * @param maxDiskBytes Most bytes of cached jars on disk. The largest javadoc /
+   *                     sources jars on Maven Central are ~460 MB.
+   * @param maxWarmBytes Most bytes of central directories held by warm jars: a warm
+   *                     jar's `ZipFile` holds its central directory in the heap (20 MB
+   *                     for the largest real jar, under 1 MB for most).
+   * @param zip          Limits on each jar's central directory and entry count, checked
+   *                     before it is opened. (Its extraction limits don't apply here.)
+   */
+  final case class Limits(
+    maxJars: Int = 10_000,
+    maxDiskBytes: Long = 4L << 30,
+    maxWarmBytes: Long = 128L << 20,
+    zip: MavenCentral.ZipLimits = MavenCentral.ZipLimits(),
+  )
+
   /** Reads `in` to the end. When `size` (an entry's recorded uncompressed
    *  size) is known, allocates exactly that once. If the stream turns out
    *  longer than recorded, the rest is appended, so a wrong size never
@@ -327,8 +410,9 @@ object JarCache:
    */
   case class UpstreamUnavailableError(gav: GroupArtifactVersion, reason: String)
 
-  /** Failures a downloader passed to [[JarCache.make]] may report. */
-  type DownloadError = NotFoundError | UpstreamUnavailableError
+  /** Failures a downloader passed to [[JarCache.make]] may report. A jar over the
+   *  downloader's [[MavenCentral.DownloadLimits]] is an [[UpstreamCorruptError]]. */
+  type DownloadError = NotFoundError | UpstreamUnavailableError | UpstreamCorruptError
 
   /** Failures of [[JarCache.get]]. */
   type GetError = NotFoundError | UpstreamCorruptError | UpstreamUnavailableError
@@ -336,13 +420,23 @@ object JarCache:
   /**
    * Whether `t` is a transient upstream failure rather than a bug: any
    * `IOException` (which covers connect/DNS/no-route failures, dropped
-   * connections and the request timeouts `MavenCentral` raises) or a
-   * [[MavenCentral.TemporaryServerError]].
+   * connections and the request timeouts `MavenCentral` raises), a
+   * [[MavenCentral.TemporaryServerError]], or upstream content this library
+   * refuses ([[MavenCentral.MalformedResponse]], [[MavenCentral.LimitExceeded]]).
    */
   private[zio_mavencentral] def isUpstreamFailure(t: Throwable): Boolean = t match
     case _: java.io.IOException               => true
     case _: MavenCentral.TemporaryServerError => true
+    case _: MalformedResponse                 => true
+    case _: LimitExceeded                     => true
     case _                                    => false
+
+  /** A downloader's failure: a jar over its limits is corrupt (it can't be used as
+   *  published), an upstream failure unavailable, anything else a defect. */
+  private def downloadFailure(gav: GroupArtifactVersion)(t: Throwable): IO[UpstreamUnavailableError | UpstreamCorruptError, Nothing] = t match
+    case e: LimitExceeded                => ZIO.fail(UpstreamCorruptError(gav, e.bytes, e.reason))
+    case _ if isUpstreamFailure(t)       => ZIO.fail(UpstreamUnavailableError(gav, describeUpstreamFailure(t)))
+    case _                               => ZIO.die(t)
 
   /**
    * A readable description of an upstream failure. Netty's connect exceptions
@@ -382,10 +476,12 @@ object JarCache:
     val gav: GroupArtifactVersion,
     val file: File,
     val sizeBytes: Long,
+    val cenBytes: Long,
     val meta: JarMeta,
     state: Ref[EntryState],
     promotionMutex: Semaphore,
     lastAccess: Ref[Long],
+    promoted: UIO[Unit] = ZIO.unit,
   ):
     /**
      * Volatile flag: set to true by [[shutdown]] (cache-wide close) or by
@@ -431,7 +527,7 @@ object JarCache:
                      s.zip match
                        case Some(zip) => (Some(zip), s.copy(refCount = s.refCount + 1))
                        case None      => (None, s)
-                   .someOrElseZIO(promote)
+                   .someOrElseZIO(promote <* promoted)
         yield zip
       )(_ => state.update(s => s.copy(refCount = s.refCount - 1)))
 
@@ -458,6 +554,20 @@ object JarCache:
                 newZip <- ZIO.attemptBlockingIO(ZipFile(file)).orDie
                 _      <- state.update(s => s.copy(refCount = s.refCount + 1, zip = Some(newZip)))
               yield newZip
+
+    /** When it was last used or asked for (`System.nanoTime`). */
+    def lastAccessed: UIO[Long] = lastAccess.get
+
+    /** Marks it used now. */
+    def touch: UIO[Unit] = lastAccess.set(java.lang.System.nanoTime())
+
+    /** Demotes it now if warm and not in use (nor used since this call began). */
+    private[zio_mavencentral] def forceDemote(label: String): UIO[Boolean] =
+      ZIO.succeed(java.lang.System.nanoTime()).flatMap(tryDemote(_, -1L, label))
+
+    /** Evicts it now if not in use (nor used since this call began), demoting it first. */
+    private[zio_mavencentral] def forceEvict(label: String): UIO[Boolean] =
+      ZIO.succeed(java.lang.System.nanoTime()).flatMap(now => tryDemote(now, -1L, label) *> tryEvict(now, -1L, label))
 
     /** True if currently warm (open `ZipFile` resident). For diagnostics. */
     def isWarm: UIO[Boolean] =
@@ -588,9 +698,38 @@ object JarCache:
             .someOrFail(JarEntryNotFound(entry.gav, path))
             .map(e => Option.when(e.getSize >= 0)(e.getSize))
 
+    /**
+     * Read one entry's bytes, at most `maxBytes` of them. Random-access into the jar; no
+     * full scan. The jar is its publisher's, and so is the size its central directory gives
+     * an entry: an entry that records more than `maxBytes` fails at once, and one that
+     * inflates to more (whatever it records) fails when byte `maxBytes + 1` is read, so
+     * about `maxBytes` at most are ever in memory. Too big, or compressed data that doesn't
+     * inflate, is [[UpstreamCorruptError]]: the jar can't be used as published.
+     */
+    def readEntry(path: String, maxBytes: Int): IO[JarEntryNotFound | UpstreamCorruptError, Array[Byte]] =
+      def corrupt(reason: String) = UpstreamCorruptError(entry.gav, entry.sizeBytes, s"its entry '$path' $reason")
+      ZIO.scoped:
+        entry.acquire.flatMap: zip =>
+          ZIO.attemptBlockingIO(Option(zip.getEntry(path))).orDie.flatMap:
+            case None => ZIO.fail(JarEntryNotFound(entry.gav, path))
+            case Some(e) if e.getSize > maxBytes => ZIO.fail(corrupt(s"records ${e.getSize} bytes, over the $maxBytes-byte limit"))
+            case Some(e) =>
+              ZIO.scoped(ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(zip.getInputStream(e).nn)).flatMap(in => ZIO.attemptBlockingIO(Zips.readAtMost(in, e.getSize, maxBytes))))
+                .catchAll:
+                  // Invalid or truncated compressed data: the publisher's bytes, not a broken disk.
+                  case z @ (_: java.util.zip.ZipException | _: java.io.EOFException) =>
+                    ZIO.fail(corrupt(s"doesn't inflate: ${Option(z.getMessage).getOrElse("-")}"))
+                  case io => ZIO.die(io)
+                .someOrFail(corrupt(s"inflates past the $maxBytes-byte limit"))
+
+    /** [[readEntry(path,maxBytes)*]] as a UTF-8 string. */
+    def readEntryString(path: String, maxBytes: Int): IO[JarEntryNotFound | UpstreamCorruptError, String] =
+      readEntry(path, maxBytes).map(String(_, StandardCharsets.UTF_8))
+
     /** Read one entry's bytes. Random-access into the jar; no full scan.
      *  Allocates the entry's size (from the central directory) once, rather
      *  than `readAllBytes`' growing buffers plus a final copy (~2× the size). */
+    @deprecated("use readEntry(path, maxBytes): this one reads however many bytes the entry inflates to, whatever size the jar records, so a small crafted jar can fill the heap", "0.21.0")
     def readEntry(path: String): IO[JarEntryNotFound, Array[Byte]] =
       ZIO.scoped:
         entry.acquire.flatMap: zip =>
@@ -606,11 +745,14 @@ object JarCache:
             case bytes => ZIO.succeed(bytes)
 
     /** Read one entry as a UTF-8 string. */
+    @deprecated("use readEntryString(path, maxBytes): this one reads however many bytes the entry inflates to, whatever size the jar records, so a small crafted jar can fill the heap", "0.21.0")
     def readEntryString(path: String): IO[JarEntryNotFound, String] =
       readEntry(path).map(new String(_, StandardCharsets.UTF_8))
 
     /**
-     * Stream one entry's bytes without buffering the whole entry in heap.
+     * Stream one entry's bytes without buffering the whole entry in heap. The
+     * stream runs for as many bytes as the entry inflates to, which can be far
+     * more than [[entrySize]] says: bound it (`take`) where that matters.
      *
      * Backed by the cached `ZipFile`'s `InputStream` for the requested
      * entry, read in `chunkSize` byte chunks. The entry's refcount and
@@ -713,22 +855,19 @@ object JarCache:
    */
   def httpDownloader(
     uri: GroupArtifactVersion => ZIO[MavenCentralRepo, NotFoundError | MavenCentral.TemporaryServerError | Throwable, URL],
+    limits: DownloadLimits = DownloadLimits(),
   ): (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
     (gav, target) =>
       // Network failures and transient HTTP errors are typed (callers can say
       // "upstream unavailable, retry" instead of surfacing a defect); anything
       // else is still a bug and dies.
-      def upstream(t: Throwable): IO[UpstreamUnavailableError, Nothing] =
-        if isUpstreamFailure(t) then ZIO.fail(UpstreamUnavailableError(gav, describeUpstreamFailure(t)))
-        else ZIO.die(t)
-
       val resolveUrl: ZIO[MavenCentralRepo, DownloadError, URL] =
         uri(gav)
           .catchAll:
             case nf: NotFoundError => ZIO.fail(nf)
-            case t: Throwable      => upstream(t)
+            case t: Throwable      => downloadFailure(gav)(t)
 
-      resolveUrl.flatMap(MavenCentral.downloadJar(_, target).catchAll(upstream))
+      resolveUrl.flatMap(MavenCentral.downloadJar(_, target, limits = limits).catchAll(downloadFailure(gav)))
 
   /**
    * Production downloader: one streaming GET of
@@ -742,13 +881,14 @@ object JarCache:
    * A body that stops arriving for `idleTimeout` fails the download (as
    * upstream-unavailable, so the partial file is discarded and the next `get`
    * retries). Without it, a stalled transfer would hold its fetch slot forever:
-   * the per-attempt timeout only covers getting the response headers.
+   * the per-attempt timeout only covers getting the response headers. A
+   * download that takes longer than [[MavenCentral.DownloadLimits.maxDuration]]
+   * fails the same way; one over [[MavenCentral.DownloadLimits.maxBytes]] is an
+   * [[UpstreamCorruptError]] (a `Content-Length` over it before the body is read).
    */
-  def mavenCentralDownloader(classifier: String, idleTimeout: Duration = 30.seconds): (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
+  def mavenCentralDownloader(classifier: String, idleTimeout: Duration = 30.seconds, limits: DownloadLimits = DownloadLimits()): (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
     (gav, target) =>
-      def upstream(t: Throwable): IO[UpstreamUnavailableError, Nothing] =
-        if isUpstreamFailure(t) then ZIO.fail(UpstreamUnavailableError(gav, describeUpstreamFailure(t)))
-        else ZIO.die(t)
+      def upstream(t: Throwable) = downloadFailure(gav)(t)
       val path = MavenCentral.artifactPath(gav.groupId, Some(MavenCentral.ArtifactAndVersion(gav.artifactId, Some(gav.version)))) /
         s"${gav.artifactId}-${gav.version}-$classifier.jar"
       ZIO.scoped:
@@ -758,12 +898,11 @@ object JarCache:
             if MavenCentral.isAbsent(response.status) then ZIO.fail(NotFoundError(gav.groupId, gav.artifactId, gav.version))
             else if !response.status.isSuccess then upstream(MavenCentral.temporaryOrUnknown(response))
             else
-              response.body.asStream
-                .timeoutFail(java.io.IOException(s"jar download stalled: no bytes for ${idleTimeout.render}"))(idleTimeout)
-                .via(ZPipeline.rechunk(64 * 1024))
-                .run(ZSink.fromPath(target.toPath))
+              MavenCentral.toFile(response, target, path.encode, limits.maxBytes,
+                _.timeoutFail(java.io.IOException(s"jar download stalled: no bytes for ${idleTimeout.render}"))(idleTimeout))
                 .catchAll(upstream)
                 .as(JarMeta(response.header(Header.LastModified).map(_.value), response.header(Header.ETag)))
+      .timeoutFail(UpstreamUnavailableError(gav, s"jar download took over ${limits.maxDuration.render}"))(limits.maxDuration)
 
   /**
    * Construct a `JarCache`. The returned ZIO requires a [[zio.Scope]]; when
@@ -796,6 +935,8 @@ object JarCache:
    *                        runs. Should be at most `warmIdleTtl / 2`
    *                        for the actual idle time before demotion to
    *                        be close to `warmIdleTtl`.
+   * @param limits          Bounds on the cache and on each jar it opens
+   *                        (see [[JarCache.Limits]]).
    */
   def make(
     cacheDir: File,
@@ -804,6 +945,7 @@ object JarCache:
     warmIdleTtl: Duration = 30.minutes,
     coldIdleTtl: Option[Duration] = None,
     sweepInterval: Duration = 1.minute,
+    limits: Limits = Limits(),
   ): ZIO[Scope, Nothing, JarCache] =
     val makeCacheDir =
       ZIO.attemptBlockingIO:
@@ -815,7 +957,7 @@ object JarCache:
       _       <- makeCacheDir
       jars    <- ConcurrentMap.empty[GroupArtifactVersion, CacheEntry]
       pending <- ConcurrentMap.empty[GroupArtifactVersion, Promise[GetError, JarHandle]]
-      cache    = JarCache(cacheDir, jars, pending, download, label, warmIdleTtl, coldIdleTtl)
+      cache    = JarCache(cacheDir, jars, pending, download, label, warmIdleTtl, coldIdleTtl, limits)
       // Sweeper runs for the life of the cache scope; the close-all
       // finalizer below also covers the case where the sweeper hasn't
       // had a chance to demote anything by shutdown time.

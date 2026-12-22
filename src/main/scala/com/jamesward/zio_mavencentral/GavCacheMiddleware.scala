@@ -46,19 +46,41 @@ object GavCacheMiddleware:
 
   /**
    * True if the request is a GET / HEAD whose path begins with
-   * `/<groupId>/<artifactId>/<version>/...` and the version is *not* the
-   * special `latest` marker. The `latest` exclusion is important because
-   * `/.../latest/...` redirects to a changing concrete version, so its
-   * response is *not* immutable.
+   * `/<groupId>/<artifactId>/<version>/...`, the three are Maven coordinates
+   * Maven Central could hold ([[isGroupId]], [[isArtifactId]], [[isVersion]]),
+   * and the version is *not* the special `latest` marker. The `latest`
+   * exclusion is important because `/.../latest/...` redirects to a changing
+   * concrete version, so its response is *not* immutable.
+   *
+   * Other routes of the app with 4+ segments whose first three happen to be
+   * valid coordinates (`/api/v1/users/me`) still match: pass the aspects an
+   * `isImmutable` that excludes them.
    */
   def isImmutableAssetPath(request: Request): Boolean =
-    val segs = request.path.segments.toList
+    val segs = request.path.segments
     (request.method == Method.GET || request.method == Method.HEAD)
       && segs.length >= 4
       && segs(2) != "latest"
-      && Version.unapply(segs(2)).isDefined
-      && GroupId.unapply(segs(0)).isDefined
-      && ArtifactId.unapply(segs(1)).isDefined
+      && isGroupId(segs(0))
+      && isArtifactId(segs(1))
+      && isVersion(segs(2))
+
+  private def isIdChar(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+
+  /** Maven's id characters (`[A-Za-z0-9_.-]+`), with no empty dot-separated part:
+   *  each part is a directory on Maven Central. */
+  def isGroupId(s: String): Boolean =
+    s.nonEmpty && s.forall(isIdChar) && s.split('.').forall(_.nonEmpty) && !s.endsWith(".")
+
+  /** Maven's id characters (`[A-Za-z0-9_.-]+`), and not `.` or `..`. */
+  def isArtifactId(s: String): Boolean =
+    s.nonEmpty && s.forall(isIdChar) && s != "." && s != ".."
+
+  /** Printable ASCII without the characters Maven refuses in a version
+   *  (`\ / : " < > | ? *`), and not `.` or `..`. */
+  def isVersion(s: String): Boolean =
+    s.nonEmpty && s != "." && s != ".." && s.forall(c => c > ' ' && c < 0x7f && !"\\/:\"<>|?*".contains(c))
 
   /**
    * Path-derived weak `ETag`. Stable across server restarts — depends only
@@ -93,12 +115,13 @@ object GavCacheMiddleware:
    * Outgoing aspect: on successful responses for GAV-immutable paths, strip
    * any disk- or jar-derived `ETag` / `Last-Modified` (they're unstable
    * across restarts) and replace them with the path-derived stable
-   * validators plus the immutable cache-control header.
+   * validators plus the immutable cache-control header. `isImmutable` says
+   * which requests those are (default [[isImmutableAssetPath]]).
    */
-  def cacheHeaders(maxAge: Duration = 365.days): HandlerAspect[Any, Unit] =
+  def cacheHeaders(maxAge: Duration = 365.days, isImmutable: Request => Boolean = isImmutableAssetPath): HandlerAspect[Any, Unit] =
     val cc = immutableCacheControl(maxAge)
     HandlerAspect.intercept: (request, response) =>
-      if isImmutableAssetPath(request) && response.status.isSuccess then
+      if isImmutable(request) && response.status.isSuccess then
         response
           .removeHeader(Header.ETag)
           .removeHeader(Header.LastModified)
@@ -113,16 +136,18 @@ object GavCacheMiddleware:
    * `If-Modified-Since` for a GAV-immutable path, short-circuit with
    * `304 Not Modified` *before* routing — any matching validator is
    * sufficient because the bytes are immutable. Skips the jar fetch
-   * entirely for cached-client requests.
+   * entirely for cached-client requests. `isImmutable` says which requests
+   * those are (default [[isImmutableAssetPath]]); use the same one as for
+   * [[cacheHeaders]].
    */
-  def notModified(maxAge: Duration = 365.days): HandlerAspect[Any, Unit] =
+  def notModified(maxAge: Duration = 365.days, isImmutable: Request => Boolean = isImmutableAssetPath): HandlerAspect[Any, Unit] =
     val cc = immutableCacheControl(maxAge)
     HandlerAspect.interceptIncomingHandler:
       Handler.fromFunctionZIO[Request]: request =>
         val hasValidator =
           request.header(Header.IfNoneMatch).isDefined
             || request.header(Header.IfModifiedSince).isDefined
-        if isImmutableAssetPath(request) && hasValidator then
+        if isImmutable(request) && hasValidator then
           ZIO.fail(
             Response
               .status(Status.NotModified)

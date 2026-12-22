@@ -44,7 +44,7 @@ object MirrorSpec extends ZIOSpecDefault:
       val path     = if mirror == "api" then request.url.queryParam("prefix").getOrElse("") else segments.drop(2).mkString("/") + (if request.path.hasTrailingSlash then "/" else "")
       seen.update(_ :+ (mirror -> path)) *> answers.get.map(_.get(mirror).fold(Response.status(Status.NotFound))(_(path, request)))
 
-  private def repoLayer(rateLimit: RateLimit = RateLimit()): ZLayer[Client & Fakes, Nothing, MavenCentralRepo] =
+  private def repoLayer(rateLimit: RateLimit = RateLimit(), maxBodyBytes: Long = 16L << 20): ZLayer[Client & Fakes, Nothing, MavenCentralRepo] =
     // A short breaker window, so a test can trip it.
     ZLayer.service[Fakes].flatMap: env =>
       val fakes = env.get
@@ -57,6 +57,7 @@ object MirrorSpec extends ZIOSpecDefault:
         requestTimeout = 2.seconds,
         rateLimit = rateLimit,
         breaker = BreakerSettings(window = 1.second, minCalls = 5),
+        maxBodyBytes = maxBodyBytes,
       )
 
   private val metadataXml =
@@ -69,8 +70,8 @@ object MirrorSpec extends ZIOSpecDefault:
 
   private def failure[E](exit: Exit[E, ?]): Option[E] = exit.causeOption.flatMap(_.failureOption)
 
-  private def withRepo[E, A](rateLimit: RateLimit = RateLimit())(effect: ZIO[MavenCentralRepo & Client, E, A]): ZIO[Fakes & Client, E, A] =
-    ZIO.serviceWithZIO[Fakes](_.reset) *> effect.provideSome[Fakes & Client](repoLayer(rateLimit))
+  private def withRepo[E, A](rateLimit: RateLimit = RateLimit(), maxBodyBytes: Long = 16L << 20)(effect: ZIO[MavenCentralRepo & Client, E, A]): ZIO[Fakes & Client, E, A] =
+    ZIO.serviceWithZIO[Fakes](_.reset) *> effect.provideSome[Fakes & Client](repoLayer(rateLimit, maxBodyBytes))
 
   private val tempJar: UIO[java.io.File] =
     ZIO.attemptBlockingIO(Files.createTempFile("mirror-spec", ".jar").nn.toFile).orDie
@@ -129,6 +130,43 @@ object MirrorSpec extends ZIOSpecDefault:
         yield assertTrue(
           latest == Version("1.1"),
           output.exists(_.message() == "Authoritative mirror said not found; a fallback has it"),
+        )
+      },
+      test("metadata that isn't XML, or declares a DOCTYPE, is a failure, not a defect") {
+        val doctype = "<?xml version=\"1.0\"?><!DOCTYPE m [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><metadata>&x;</metadata>"
+        for
+          fakes   <- ZIO.service[Fakes]
+          html    <- withRepo()(fakes.set("repo1")(ok("<html><body>Just a moment...")) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          latest  <- withRepo()(fakes.set("repo1")(ok("<html><body>Just a moment...")) *> latestOrFail(ga).exit)
+          entity  <- withRepo()(fakes.set("repo1")(ok(doctype)) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          pomXml  <- withRepo()(fakes.set("gcs")(ok("not xml")) *> pom(ga.groupId, ga.artifactId, Version("1.0")).exit)
+          group   <- withRepo()(fakes.set("repo1")((p, _) => if p == "com/foo/" then Response.text("<a href=\"bar/\">bar/</a>") else Response.text("<metadata")) *> searchArtifacts(ga.groupId).exit)
+        yield
+          def malformed(exit: Exit[?, ?]) = exit.causeOption.exists(c => c.dieOption.isEmpty && c.failureOption.exists(_.isInstanceOf[MalformedResponse]))
+          assertTrue(malformed(html), malformed(entity), malformed(pomXml), malformed(group), failure(latest).exists(_.isInstanceOf[LatestUnavailable]))
+      },
+      test("XML nested deeper than maxXmlDepth is refused") {
+        def nested(depth: Int) = "<metadata>" + "<a>" * depth + "</a>" * depth + "</metadata>"
+        for
+          fakes   <- ZIO.service[Fakes]
+          deep    <- withRepo()(fakes.set("repo1")(ok(nested(maxXmlDepth + 50))) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          shallow <- withRepo()(fakes.set("repo1")(ok(nested(50))) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+        yield assertTrue(failure(deep).exists(_.isInstanceOf[MalformedResponse]), shallow.isSuccess)
+      },
+      test("a response over maxBodyBytes fails without being read whole, by Content-Length or as it runs past") {
+        val big = "<metadata>" + ("x" * 5000) + "</metadata>"
+        val unsized: Answer = (_, _) => Response(body = Body.fromStreamChunked(ZStream.fromChunk(Chunk.fromArray(big.getBytes("UTF-8")))))
+        for
+          fakes   <- ZIO.service[Fakes]
+          sized   <- withRepo(maxBodyBytes = 1000)(fakes.set("repo1")(ok(big)) *> fakes.set("gcs")(ok(big)) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          chunked <- withRepo(maxBodyBytes = 1000)(fakes.set("repo1")(unsized) *> fakes.set("gcs")(unsized) *> mavenMetadata(ga.groupId, ga.artifactId).exit)
+          latest  <- withRepo(maxBodyBytes = 1000)(fakes.set("repo1")(ok(big)) *> fakes.set("gcs")(ok(big)) *> latestOrFail(ga).exit)
+          small   <- withRepo(maxBodyBytes = 1000)(fakes.set("repo1")(ok(metadataXml)) *> mavenMetadata(ga.groupId, ga.artifactId))
+        yield assertTrue(
+          failure(sized).exists(_.isInstanceOf[LimitExceeded]),
+          failure(chunked).exists(_.isInstanceOf[LimitExceeded]),
+          failure(latest).exists(_.isInstanceOf[LatestUnavailable]),
+          versionsOf(small.value) == Seq(Version("1.1"), Version("1.0")),
         )
       },
       test("an unchanged artifact revalidates with a 304") {
@@ -203,6 +241,45 @@ object MirrorSpec extends ZIOSpecDefault:
           size == 2050L,
         )
       },
+      test("a jar over maxBytes is refused, by Content-Length before the body or as it runs past, and isn't retried") {
+        val gav    = GroupArtifactVersion(ga.groupId, ga.artifactId, Version("1.0"))
+        val limits = DownloadLimits(maxBytes = 1000)
+        val sized: Answer   = (_, _) => Response(body = Body.fromChunk(Chunk.fill(4096)(1.toByte)))
+        val unsized: Answer = (_, _) => Response(body = Body.fromStreamChunked(ZStream.fromChunk(Chunk.fill(4096)(1.toByte))))
+        for
+          fakes    <- ZIO.service[Fakes]
+          target   <- tempJar
+          byLength <- withRepo()(fakes.set("gcs")(sized) *> JarCache.mavenCentralDownloader("javadoc", limits = limits)(gav, target).exit)
+          dir      <- ZIO.attemptBlockingIO(Files.createTempDirectory("mirror-spec-big").nn.toFile).orDie
+          running  <- withRepo()(fakes.set("gcs")(unsized) *> ZIO.scoped(JarCache.make(dir, JarCache.mavenCentralDownloader("javadoc", limits = limits)).flatMap(_.get(gav))).exit)
+          asked    <- fakes.asked("gcs")
+          leftover <- ZIO.attemptBlockingIO(dir.listFiles.nn.toList.filter(_.getName.endsWith(".jar"))).orDie
+          plain    <- withRepo()(fakes.set("gcs")(unsized) *> downloadJar(fakes.url("gcs").addPath("x.jar"), target, limits = limits).exit)
+        yield assertTrue(
+          failure(byLength).exists(_.isInstanceOf[JarCache.UpstreamCorruptError]),
+          failure(running).exists(_.isInstanceOf[JarCache.UpstreamCorruptError]),
+          asked.size == 1,
+          leftover.isEmpty,
+          failure(plain).exists(_.isInstanceOf[LimitExceeded]),
+        )
+      },
+      test("a download slower than maxDuration fails as unavailable, though it never stalls") {
+        val gav = GroupArtifactVersion(ga.groupId, ga.artifactId, Version("1.0"))
+        // 2 KB in 10 pieces 200 ms apart: never idle for long, but 2 s in all.
+        val slow: Answer = (_, _) =>
+          Response(body = Body.fromStream(ZStream.fromIterable(List.fill(10)(Chunk.fill(205)(2.toByte))).schedule(Schedule.spaced(200.millis)).flattenChunks, 2050L))
+        for
+          fakes         <- ZIO.service[Fakes]
+          target        <- tempJar
+          (took, exit)  <- withRepo()(fakes.set("gcs")(slow) *>
+                             JarCache.mavenCentralDownloader("javadoc", idleTimeout = 1.second, limits = DownloadLimits(maxDuration = 500.millis))(gav, target).exit).timed
+          plain         <- withRepo()(fakes.set("gcs")(slow) *> downloadJar(fakes.url("gcs").addPath("x.jar"), target, limits = DownloadLimits(maxDuration = 500.millis)).exit)
+        yield assertTrue(
+          failure(exit).exists(_.isInstanceOf[JarCache.UpstreamUnavailableError]),
+          took < 1500.millis,
+          failure(plain).exists(_.isInstanceOf[java.io.IOException]),
+        )
+      },
       test("artifactExists checks the POM, which GCS has") {
         for
           fakes      <- ZIO.service[Fakes]
@@ -239,6 +316,14 @@ object MirrorSpec extends ZIOSpecDefault:
           failure(emptyOnGcs).exists(_.isInstanceOf[NotFoundOnFallback]),
           failure(absent).exists(_.isInstanceOf[GroupIdNotFoundError]),
         )
+      },
+      test("a listing of 100,000 artifacts parses in linear time") {
+        val html = (0 until 100_000).map(i => s"<a href=\"artifact-$i/\" title=\"artifact-$i/\">artifact-$i/</a>  2024-01-01 00:00  -").mkString("<html><body>\n", "\n", "\n</body></html>")
+        for
+          fakes         <- ZIO.service[Fakes]
+          (took, names) <- withRepo()(fakes.set("repo1")((p, _) => if p == "com/foo/" then Response.text(html) else Response.notFound) *>
+                             searchArtifacts(ga.groupId).timeout(20.seconds)).timed
+        yield assertTrue(names.exists(_.value.size == 100_000), took < 5.seconds)
       },
       test("parseBucketPage reads prefixes and the next page token") {
         val (names, token) = parseBucketPage("maven2/com/foo/")("""{"nextPageToken":"t1","prefixes":["maven2/com/foo/a/","maven2/com/foo/b_2.13/"]}""")

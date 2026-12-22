@@ -46,6 +46,16 @@ object ExtractZipSpec extends ZIOSpecDefault:
                 .orDie
     yield (result, files)
 
+  // One entry of `bytes` zeros: deflate packs it about 1,000 to 1.
+  private def writeBomb(target: File, bytes: Long): Unit =
+    val out = ZipOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(target)))
+    try
+      out.putNextEntry(ZipEntry("bomb.bin"))
+      val zeros = new Array[Byte](1 << 20)
+      (0L until bytes / zeros.length).foreach(_ => out.write(zeros))
+      out.closeEntry()
+    finally out.close()
+
   def spec = suite("extractZipFile")(
     test("extracts entries, including nested directories") {
       ZIO.scoped:
@@ -62,6 +72,40 @@ object ExtractZipSpec extends ZIOSpecDefault:
             result.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[java.util.zip.ZipException]),
             files == Set("in.zip"),
           )
+    },
+    test("a decompression bomb stops at the default expansion limit, far short of its size") {
+      ZIO.scoped:
+        for
+          tmp    <- tempDir("extract-zip-bomb")
+          zip     = File(tmp, "bomb.zip")
+          dest    = File(tmp, "dest")
+          _      <- ZIO.attemptBlockingIO(writeBomb(zip, 256L << 20)).orDie
+          result <- MavenCentral.extractZipFile(zip.toPath, dest).exit
+          wrote  <- ZIO.attemptBlockingIO(File(dest, "bomb.bin").length()).orDie
+          packed <- ZIO.attemptBlockingIO(zip.length()).orDie
+        yield assertTrue(
+          result.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[MavenCentral.LimitExceeded]),
+          wrote <= packed * MavenCentral.ZipLimits().maxExpansionRatio + (1 << 16),
+        )
+    },
+    test("an entry over maxEntryBytes, more entries than maxEntries, or a central directory over its limit fails") {
+      def failsWith(names: Seq[String], limits: MavenCentral.ZipLimits, reason: String) =
+        for
+          tmp    <- tempDir("extract-zip-limits")
+          zip     = File(tmp, "in.zip")
+          _      <- ZIO.attemptBlockingIO(writeZip(zip, names)).orDie
+          result <- MavenCentral.extractZipFile(zip.toPath, File(tmp, "dest"), limits).exit
+        yield result.causeOption.flatMap(_.failureOption).exists {
+          case e: MavenCentral.LimitExceeded => e.reason.contains(reason)
+          case _                             => false
+        }
+      ZIO.scoped:
+        for
+          entry   <- failsWith(Seq(("abcdefghi/" * 120) + "x"), MavenCentral.ZipLimits(maxEntryBytes = 1000), "inflates past the 1000-byte limit")
+          entries <- failsWith(Seq("a", "b", "c"), MavenCentral.ZipLimits(maxEntries = 2), "3 entries")
+          cen     <- failsWith((1 to 100).map(i => s"$i" * 50), MavenCentral.ZipLimits(maxCentralDirectoryBytes = 1000), "central directory")
+          fits    <- failsWith(Seq("a", "b"), MavenCentral.ZipLimits(maxEntries = 2, maxEntryBytes = 10), "")
+        yield assertTrue(entry, entries, cen, !fits)
     },
     test("an absolute entry name fails") {
       ZIO.scoped:
