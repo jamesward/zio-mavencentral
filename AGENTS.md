@@ -85,19 +85,28 @@ demand. The adversarial reviews (2026-12) set these; keep them:
   - `JarHandle.readEntry(path, maxBytes)` / `readEntryString(path, maxBytes)` count inflated bytes
     (an entry inflates past the size the central directory records); too big, or data that doesn't
     inflate, is `UpstreamCorruptError`. The one-argument forms are deprecated since 0.21.0 (remove
-    in a later release); `streamEntry` is unbounded by design, callers `take`.
+    in a later release); `entryStream` is unbounded by design, callers `take`.
   - Upstream XML goes through `MavenCentral.parseXml`: scala-xml's safe parser settings (no
     DOCTYPE), `maxXmlDepth` 100 (JDK 25's own secure-processing default, pinned for older JDKs);
     anything that doesn't parse is `MalformedResponse` (`latestOrFail`: `LatestUnavailable`).
   - Directory listings parse in linear time (`listedDirectory`, no regex; a `Chunk`, not `List`
     appends: 100,000 entries took over a minute of CPU before).
+- Reading an entry's data (`readEntry(path, maxBytes)`, `entryStream`) fails with
+  `UpstreamCorruptError` when its compressed data is invalid (`ZipException`, also a bad local
+  header) or truncated (`EOFException`), at the start or partway through a stream; any other
+  `IOException` there is the local disk, a defect. Both go through `JarHandle.dataFailure`
+  (`JarCacheSpec` "entryStream: ..."). `streamEntry`, which dies on it, is deprecated since 0.22.0
+  (remove in a later release). The central-directory lookups (`hasEntry`, `entrySize`,
+  `entryNames`, `filter*`) stay `UIO`/`.orDie`: `ZipFile` holds the central directory in memory
+  and validates names, comments and extra fields when it opens the jar (`openDownloaded` makes
+  that `UpstreamCorruptError`), so a jar's contents can't fail them.
 - `GavCacheMiddleware.isImmutableAssetPath` needs the first three segments to be coordinates Maven
   Central could hold (`isGroupId`, `isArtifactId`, `isVersion`), and both aspects take an
   `isImmutable` so an app keeps its own 4+-segment routes out. Don't tighten `gavFromPath` the
   same way: javadocs.dev's guard budgets the jar fetches it names.
 
 Still open (details aren't published in this public repository): per-client fairness of the shared
-repo1 rate limit (it belongs in the app's guard, not here), and jar entry streaming.
+repo1 rate limit (it belongs in the app's guard, not here).
 
 ## Maintenance routine
 

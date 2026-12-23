@@ -180,6 +180,36 @@ object JarCacheSpec extends ZIOSpecDefault:
   private def downloads(callCount: Ref[Map[GroupArtifactVersion, Int]], gav: GroupArtifactVersion): UIO[Int] =
     callCount.get.map(_.getOrElse(gav, 0))
 
+  /** A downloader that writes a jar of `entries`, then lets `patch` change its bytes. */
+  private def patchedDownloader(entries: Map[String, Array[Byte]])(patch: Array[Byte] => Unit): (GroupArtifactVersion, File) => ZIO[Client, NotFoundError, JarMeta] =
+    (_, target) =>
+      ZIO.attemptBlockingIO:
+        writeJar(target, entries)
+        val bytes = Files.readAllBytes(target.toPath).nn
+        patch(bytes)
+        Files.write(target.toPath, bytes)
+      .orDie.as(JarMeta(None, None))
+
+  /** Overwrites the start of the first entry's deflate data (after its 30-byte local header
+   *  and a 5-character name) with `0xff`: "invalid block type". */
+  private def garbleData(bytes: Array[Byte]): Unit =
+    (35 until 60).foreach(i => bytes(i) = 0xff.toByte)
+
+  /** Halves the compressed size the central directory records for every entry, so the
+   *  inflater runs out of input partway: "Unexpected end of ZLIB input stream". */
+  private def truncateData(bytes: Array[Byte]): Unit =
+    val buf = java.nio.ByteBuffer.wrap(bytes).nn.order(java.nio.ByteOrder.LITTLE_ENDIAN).nn
+    (0 to bytes.length - 46).filter(i => buf.getInt(i) == 0x02014b50).foreach(i => buf.putInt(i + 20, buf.getInt(i + 20) / 2))
+
+  /** Failed with [[JarCache.UpstreamCorruptError]] alone: no defect. */
+  private def failedCorrupt(exit: Exit[Any, Any]): Boolean =
+    exit.causeOption.exists(c => c.dieOption.isEmpty && c.failureOption.exists(_.isInstanceOf[JarCache.UpstreamCorruptError]))
+
+  private val repetitive: Array[Byte] = Array.tabulate[Byte](10_000)(i => (i % 7).toByte)
+
+  @scala.annotation.nowarn("cat=deprecation")
+  private def deprecatedStream(handle: JarCache.JarHandle, path: String) = handle.streamEntry(path)
+
   def spec = suite("JarCache")(
 
     test("GAVs whose coordinates differ only in where `_` and `/` fall get different files") {
@@ -279,7 +309,7 @@ object JarCacheSpec extends ZIOSpecDefault:
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
 
-    test("streamEntry reads bytes without materializing the whole entry") {
+    test("entryStream reads bytes without materializing the whole entry") {
       val body = ZIO.scoped:
         withCache: (cache, _) =>
           for
@@ -287,19 +317,19 @@ object JarCacheSpec extends ZIOSpecDefault:
             // Use a tiny chunkSize to make sure the result is reassembled
             // from multiple chunks rather than a single read.
             asString <- handle
-                          .streamEntry("pkg/Foo.html", chunkSize = 4)
+                          .entryStream("pkg/Foo.html", chunkSize = 4)
                           .via(zio.stream.ZPipeline.utf8Decode)
                           .runFold("")(_ + _)
           yield assertTrue(asString == "<html>Foo</html>")
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
 
-    test("streamEntry on a missing path fails with JarEntryNotFound") {
+    test("entryStream on a missing path fails with JarEntryNotFound") {
       val body = ZIO.scoped:
         withCache: (cache, _) =>
           for
             handle <- cache.get(gavA)
-            result <- handle.streamEntry("does-not-exist.html").runCollect.either
+            result <- handle.entryStream("does-not-exist.html").runCollect.either
           yield assertTrue(result.left.toOption.contains(JarCache.JarEntryNotFound(gavA, "does-not-exist.html")))
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
@@ -546,12 +576,12 @@ object JarCacheSpec extends ZIOSpecDefault:
         withTunedCache(warmIdleTtl = 50.millis, sweepInterval = 25.millis): (cache, _) =>
           for
             handle           <- cache.get(gavA)
-            // `streamEntry`'s scope keeps the entry's refCount at 1
+            // `entryStream`'s scope keeps the entry's refCount at 1
             // for the lifetime of the consumer. Run the consumer
             // slowly (with a delay between elements) so the sweeper has
             // multiple chances to attempt demotion while we're holding.
             streamFiber      <- handle
-                                  .streamEntry("pkg/Foo.html", chunkSize = 1)
+                                  .entryStream("pkg/Foo.html", chunkSize = 1)
                                   .schedule(zio.Schedule.fixed(20.millis))
                                   .runDrain
                                   .fork
@@ -768,6 +798,62 @@ object JarCacheSpec extends ZIOSpecDefault:
           cache  <- JarCache.make(tmp, garbled)
           result <- cache.get(gavA).flatMap(_.readEntry("a.txt", maxRead)).exit
         yield assertTrue(result.causeOption.exists(c => c.dieOption.isEmpty && c.failureOption.exists(_.isInstanceOf[JarCache.UpstreamCorruptError])))
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("entryStream: compressed data that doesn't inflate is UpstreamCorruptError, not a defect") {
+      val body = ZIO.scoped:
+        for
+          tmp    <- tempDir("jar-cache-stream-garbled")
+          cache  <- JarCache.make(tmp, patchedDownloader(Map("a.txt" -> repetitive))(garbleData))
+          handle <- cache.get(gavA)
+          result <- handle.entryStream("a.txt").runDrain.exit
+        yield assertTrue(failedCorrupt(result))
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("entryStream: truncated compressed data is UpstreamCorruptError, not a defect") {
+      val body = ZIO.scoped:
+        for
+          tmp    <- tempDir("jar-cache-stream-truncated")
+          cache  <- JarCache.make(tmp, patchedDownloader(Map("a.txt" -> repetitive))(truncateData))
+          handle <- cache.get(gavA)
+          result <- handle.entryStream("a.txt").runDrain.exit
+          read   <- handle.readEntry("a.txt", maxRead).exit
+        yield assertTrue(failedCorrupt(result), failedCorrupt(read))
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("entryStream: data that stops inflating after some bytes fails the stream there with UpstreamCorruptError") {
+      // Random bytes don't compress, so half the compressed data inflates to about half the entry.
+      val random = Array.ofDim[Byte](1 << 20)
+      java.util.Random(42).nextBytes(random)
+      val body = ZIO.scoped:
+        for
+          tmp    <- tempDir("jar-cache-stream-partway")
+          cache  <- JarCache.make(tmp, patchedDownloader(Map("r.bin" -> random))(truncateData))
+          handle <- cache.get(gavA)
+          seen   <- Ref.make(0L)
+          result <- handle.entryStream("r.bin", chunkSize = 16 * 1024).runForeachChunk(c => seen.update(_ + c.size)).exit
+          n      <- seen.get
+        yield assertTrue(failedCorrupt(result), n > 0L, n < random.length.toLong)
+      body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
+    },
+
+    test("the deprecated streamEntry still streams, and dies on data that doesn't inflate") {
+      val body = ZIO.scoped:
+        for
+          tmp     <- tempDir("jar-cache-stream-deprecated")
+          cache   <- JarCache.make(tmp, patchedDownloader(Map("a.txt" -> repetitive, "ok.txt" -> "ok".getBytes(StandardCharsets.UTF_8)))(garbleData))
+          handle  <- cache.get(gavA)
+          ok      <- deprecatedStream(handle, "ok.txt").runCollect
+          missing <- deprecatedStream(handle, "nope").runCollect.either
+          garbled <- deprecatedStream(handle, "a.txt").runDrain.exit
+        yield assertTrue(
+          String(ok.toArray, StandardCharsets.UTF_8) == "ok",
+          missing.left.toOption.contains(JarCache.JarEntryNotFound(gavA, "nope")),
+          garbled.causeOption.exists(_.dieOption.isDefined),
+        )
       body.provide(Client.default, MavenCentral.MavenCentralRepo.live)
     },
 
