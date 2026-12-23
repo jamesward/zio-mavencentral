@@ -8,7 +8,7 @@ import zio.stream.ZStream
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.util.zip.ZipFile
+import java.util.zip.{ZipEntry, ZipFile}
 
 /**
  * On-disk jar cache with random-access reads and idle-driven heap eviction.
@@ -667,12 +667,18 @@ object JarCache:
    * Read-only handle to one cached jar. Logical pointer to a
    * [[CacheEntry]]; obtaining a handle does not pin the entry's
    * `ZipFile` open — each operation on the handle does that for the
-   * duration of the operation (or, for [[streamEntry]], the duration
+   * duration of the operation (or, for [[entryStream]], the duration
    * of the resulting stream).
    *
    * `ZipFile` is documented thread-safe for concurrent reads against a
    * single instance, so multiple concurrent operations through a single
    * handle are safe.
+   *
+   * The lookups ([[hasEntry]], [[entrySize]], [[entryNames]], the `filter`
+   * methods) read only the central directory, which `ZipFile` holds in
+   * memory and validated (names, comments, extra fields) when the jar was
+   * opened, so a jar's contents can't fail them. Reading an entry's data can
+   * fail on them: see [[entryStream]] and [[readEntry(path,maxBytes)*]].
    */
   final class JarHandle private[zio_mavencentral] (private val entry: CacheEntry):
     def gav: GroupArtifactVersion = entry.gav
@@ -688,7 +694,7 @@ object JarCache:
     /**
      * The uncompressed size of the entry at `path`, from the zip's central
      * directory: an O(1) lookup that decompresses nothing. `None` when the jar
-     * doesn't record the size. Pair it with [[streamEntry]] to serve an entry
+     * doesn't record the size. Pair it with [[entryStream]] to serve an entry
      * with a `Content-Length`, and to answer a missing entry before streaming.
      */
     def entrySize(path: String): IO[JarEntryNotFound, Option[Long]] =
@@ -707,20 +713,29 @@ object JarCache:
      * inflate, is [[UpstreamCorruptError]]: the jar can't be used as published.
      */
     def readEntry(path: String, maxBytes: Int): IO[JarEntryNotFound | UpstreamCorruptError, Array[Byte]] =
-      def corrupt(reason: String) = UpstreamCorruptError(entry.gav, entry.sizeBytes, s"its entry '$path' $reason")
       ZIO.scoped:
         entry.acquire.flatMap: zip =>
-          ZIO.attemptBlockingIO(Option(zip.getEntry(path))).orDie.flatMap:
-            case None => ZIO.fail(JarEntryNotFound(entry.gav, path))
-            case Some(e) if e.getSize > maxBytes => ZIO.fail(corrupt(s"records ${e.getSize} bytes, over the $maxBytes-byte limit"))
-            case Some(e) =>
+          lookup(zip, path).flatMap:
+            case e if e.getSize > maxBytes => ZIO.fail(corrupt(path, s"records ${e.getSize} bytes, over the $maxBytes-byte limit"))
+            case e =>
               ZIO.scoped(ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(zip.getInputStream(e).nn)).flatMap(in => ZIO.attemptBlockingIO(Zips.readAtMost(in, e.getSize, maxBytes))))
-                .catchAll:
-                  // Invalid or truncated compressed data: the publisher's bytes, not a broken disk.
-                  case z @ (_: java.util.zip.ZipException | _: java.io.EOFException) =>
-                    ZIO.fail(corrupt(s"doesn't inflate: ${Option(z.getMessage).getOrElse("-")}"))
-                  case io => ZIO.die(io)
-                .someOrFail(corrupt(s"inflates past the $maxBytes-byte limit"))
+                .catchAll(dataFailure(path))
+                .someOrFail(corrupt(path, s"inflates past the $maxBytes-byte limit"))
+
+    private def corrupt(path: String, reason: String): UpstreamCorruptError =
+      UpstreamCorruptError(entry.gav, entry.sizeBytes, s"its entry '$path' $reason")
+
+    /** The entry at `path`, from the central directory `ZipFile` holds in memory. */
+    private def lookup(zip: ZipFile, path: String): IO[JarEntryNotFound, ZipEntry] =
+      ZIO.attemptBlockingIO(Option(zip.getEntry(path))).orDie.someOrFail(JarEntryNotFound(entry.gav, path))
+
+    /** A failure reading an entry's data. Compressed data that is invalid (`ZipException`,
+     *  also a bad local header) or ends early (`EOFException`) is the publisher's: the jar
+     *  can't be used as published. Any other `IOException` is the local disk: a defect. */
+    private def dataFailure(path: String)(e: java.io.IOException): IO[UpstreamCorruptError, Nothing] = e match
+      case z @ (_: java.util.zip.ZipException | _: java.io.EOFException) =>
+        ZIO.fail(corrupt(path, s"doesn't inflate: ${Option(z.getMessage).getOrElse("-")}"))
+      case io => ZIO.die(io)
 
     /** [[readEntry(path,maxBytes)*]] as a UTF-8 string. */
     def readEntryString(path: String, maxBytes: Int): IO[JarEntryNotFound | UpstreamCorruptError, String] =
@@ -729,7 +744,7 @@ object JarCache:
     /** Read one entry's bytes. Random-access into the jar; no full scan.
      *  Allocates the entry's size (from the central directory) once, rather
      *  than `readAllBytes`' growing buffers plus a final copy (~2× the size). */
-    @deprecated("use readEntry(path, maxBytes): this one reads however many bytes the entry inflates to, whatever size the jar records, so a small crafted jar can fill the heap", "0.21.0")
+    @deprecated("use readEntry(path, maxBytes): this one reads however many bytes the entry inflates to, whatever size the jar records, so a small crafted jar can fill the heap, and dies on compressed data that doesn't inflate", "0.21.0")
     def readEntry(path: String): IO[JarEntryNotFound, Array[Byte]] =
       ZIO.scoped:
         entry.acquire.flatMap: zip =>
@@ -753,32 +768,36 @@ object JarCache:
      * Stream one entry's bytes without buffering the whole entry in heap. The
      * stream runs for as many bytes as the entry inflates to, which can be far
      * more than [[entrySize]] says: bound it (`take`) where that matters.
+     * Compressed data that doesn't inflate (invalid or truncated) fails the
+     * stream with [[UpstreamCorruptError]] where it is reached, possibly after
+     * some bytes, as [[readEntry(path,maxBytes)*]] does.
      *
      * Backed by the cached `ZipFile`'s `InputStream` for the requested
      * entry, read in `chunkSize` byte chunks. The entry's refcount and
      * the `InputStream` are owned by the resulting stream's scope; both
      * are released when the stream terminates (success, failure, or
-     * interrupt). Use this for serving large jar entries over HTTP —
-     * [[readEntry]] allocates a single `byte[]` of the entry's full
-     * uncompressed size, which is fine for small files but scales poorly
-     * under concurrency on multi-MB entries.
+     * interrupt). Use this for serving large jar entries over HTTP:
+     * [[readEntry(path,maxBytes)*]] allocates the entry's bytes at once,
+     * which is fine for small files but scales poorly under concurrency
+     * on multi-MB entries.
      *
      * The entry refcount held for the lifetime of this stream prevents
      * the cache sweeper from closing the underlying `ZipFile` mid-read.
      */
+    def entryStream(path: String, chunkSize: Int = 64 * 1024): ZStream[Any, JarEntryNotFound | UpstreamCorruptError, Byte] =
+      ZStream.unwrapScoped[Any][JarEntryNotFound | UpstreamCorruptError, Byte]:
+        entry.acquire.flatMap: zip =>
+          lookup(zip, path).map: e =>
+            ZStream
+              .fromInputStreamScoped(ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(zip.getInputStream(e).nn)), chunkSize)
+              .catchAll(io => ZStream.fromZIO(dataFailure(path)(io)))
+
+    /** [[entryStream]], but compressed data that doesn't inflate is a defect. */
+    @deprecated("use entryStream(path, chunkSize): this one dies when an entry's compressed data is invalid or truncated, which a jar's publisher controls; entryStream fails with UpstreamCorruptError", "0.22.0")
     def streamEntry(path: String, chunkSize: Int = 64 * 1024): ZStream[Any, JarEntryNotFound, Byte] =
-      ZStream.unwrapScoped:
-        entry.acquire.map: zip =>
-          ZStream.unwrap:
-            ZIO.attemptBlockingIO(zip.getEntry(path)).orDie.map: e =>
-              if e == null then ZStream.fail(JarEntryNotFound(entry.gav, path))
-              else
-                ZStream
-                  .fromInputStreamScoped(
-                    ZIO.fromAutoCloseable(ZIO.attemptBlockingIO(zip.getInputStream(e).nn)),
-                    chunkSize,
-                  )
-                  .orDie
+      entryStream(path, chunkSize).catchAll:
+        case e: JarEntryNotFound     => ZStream.fail(e)
+        case e: UpstreamCorruptError => ZStream.dieMessage(s"${e.gav}: ${e.reason}")
 
     /** All entry names (files + directories). Does not decompress any data. */
     def entryNames: UIO[Set[String]] =
