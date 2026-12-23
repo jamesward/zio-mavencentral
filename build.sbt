@@ -19,7 +19,7 @@ val zioVersion = "2.1.28"
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                 % zioVersion,
   "dev.zio" %% "zio-concurrent"      % zioVersion,
-  "dev.zio" %% "zio-http"            % "3.12.0",
+  "dev.zio" %% "zio-http"            % "3.12.1",
   "dev.zio" %% "zio-schema-derivation" % "1.9.2",
 
   "nl.vroste" %% "rezilience" % "0.10.6",
@@ -34,7 +34,7 @@ libraryDependencies ++= Seq(
   "dev.zio" %% "zio-test"           % zioVersion % Test,
   "dev.zio" %% "zio-test-sbt"       % zioVersion % Test,
 
-  "com.jamesward" % "skills" % "0.0.33" % Skills,
+  "com.jamesward" % "skills" % "0.0.34" % Skills,
 )
 
 fork := true
