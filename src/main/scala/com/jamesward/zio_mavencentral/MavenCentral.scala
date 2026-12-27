@@ -445,6 +445,7 @@ object MavenCentral:
     // Required for matching `case CircuitBreakerOpen` under -language:strictEquality.
     private given CanEqual[CircuitBreaker.CircuitBreakerCallError[?], CircuitBreaker.CircuitBreakerCallError[?]] = CanEqual.derived
     private given CanEqual[RequestKind, RequestKind] = CanEqual.derived
+    private given CanEqual[Method, Method] = CanEqual.derived
     private given CanEqual[Listings, Listings] = CanEqual.derived
 
     /** Errors that count toward tripping the per-mirror circuit breaker. */
@@ -650,7 +651,11 @@ object MavenCentral:
             )
 
       def request(path: Path, method: Method, headers: Headers, content: Body, kind: RequestKind): ZIO[Any, Throwable, (Response, URL)] =
-        run(url => ZIO.scoped(client(Request(method = method, url = url, headers = headers, body = content)).flatMap(inMemory(_, url, maxBodyBytes))), path, kind)
+        // A HEAD response has no body; its Content-Length is the size of what a GET would return.
+        def read(response: Response, url: URL): IO[Throwable, Response] =
+          if method == Method.HEAD then ZIO.succeed(response.copy(body = Body.empty))
+          else inMemory(response, url, maxBodyBytes)
+        run(url => ZIO.scoped(client(Request(method = method, url = url, headers = headers, body = content)).flatMap(read(_, url))), path, kind)
 
       def streaming(path: Path, method: Method, headers: Headers, kind: RequestKind): ZIO[Scope, Throwable, (Response, URL)] =
         run(url => client(Request(method = method, url = url, headers = headers)), path, kind)

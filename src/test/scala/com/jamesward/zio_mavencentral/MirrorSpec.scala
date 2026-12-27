@@ -203,6 +203,16 @@ object MirrorSpec extends ZIOSpecDefault:
           bytes  <- ZIO.attemptBlockingIO(Files.readString(target.toPath).nn).orDie
         yield assertTrue(bytes == "from repo1")
       },
+      test("a jar bigger than maxBodyBytes still has a URL: a HEAD's Content-Length isn't a body read into memory") {
+        val jar: Answer = (_, _) => Response(body = Body.fromChunk(Chunk.fill(4096)(1.toByte)))
+        for
+          fakes  <- ZIO.service[Fakes]
+          target <- tempJar
+          url    <- withRepo(maxBodyBytes = 1000)(fakes.set("gcs")(jar) *> jarUri(ga.groupId, ga.artifactId, Version("1.0")))
+          _      <- withRepo(maxBodyBytes = 1000)(fakes.set("gcs")(jar) *> downloadJar(url, target))
+          size   <- ZIO.attemptBlockingIO(target.length()).orDie
+        yield assertTrue(url.encode.contains("/gcs/"), size == 4096L)
+      },
       test("neither has it: not found; GCS missing and repo1 failing: unavailable") {
         val gav = GroupArtifactVersion(ga.groupId, ga.artifactId, Version("1.0"))
         for
