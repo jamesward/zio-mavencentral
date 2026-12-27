@@ -67,6 +67,9 @@ demand. The adversarial reviews (2026-12) set these; keep them:
   - Responses read into memory (`MavenCentralRepo.request`, GCS listing pages) stop at
     `custom(maxBodyBytes)`, 16 MiB (largest real listing ~2.5 MB): a `Content-Length` over it fails
     before reading, a body that runs past it when it does. `LimitExceeded` doesn't trip a breaker.
+    A HEAD response (`jarUri`, `javadocUri`, `sourcesUri`) is exempt: it has no body, and its
+    `Content-Length` is the artifact's size. 0.21.0 and 0.22.0 checked it, so every jar over 16 MiB
+    had no URL (webjars-file-service answered 503 for them).
   - Downloads to disk (`downloadJar`, `downloadAndExtractZip`, `JarCache.mavenCentralDownloader`,
     `httpDownloader`) take `DownloadLimits`: `maxBytes` 1 GiB (also checked against
     `Content-Length` first), `maxDuration` 10 minutes for the whole transfer (the 30 s
