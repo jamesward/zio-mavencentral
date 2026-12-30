@@ -11,9 +11,6 @@ scalacOptions ++= Seq(
   "-Werror",
 )
 
-// SkillsJars: extract agent Skills with `./sbta extractSkillsJars`
-skillsJarsOutputDir := Some(file(".kiro/skills"))
-
 val zioVersion = "2.1.28"
 
 libraryDependencies ++= Seq(
@@ -33,8 +30,6 @@ libraryDependencies ++= Seq(
 
   "dev.zio" %% "zio-test"           % zioVersion % Test,
   "dev.zio" %% "zio-test-sbt"       % zioVersion % Test,
-
-  "com.jamesward" % "skills" % "0.0.35" % Skills,
 )
 
 fork := true
