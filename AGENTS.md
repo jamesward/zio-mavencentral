@@ -10,7 +10,9 @@ Follow the `zen-of-projects` Skill; this file records only project-specific fact
 
 ## Skills
 
-Extract the Skills with `./sbta extractSkillsJars` (into `.kiro/skills/`) and read the relevant ones before working.
+The Skills come from the `skills` MCP server (`https://mcp.jamesward.com/`, configured in `.mcp.json` and
+`.kiro/settings/mcp.json`). Read the relevant ones before working. Where MCP Skills aren't listed (Claude Code
+scheduled tasks), read them as resources, for example `skill://jamesward/skills/zen-of-projects/SKILL.md`.
 
 - For Scala 3 and ZIO code (writing or reviewing it), follow `zen-of-scala`.
 - For design, domain modeling, effects and testing strategy, follow `zen-of-james`.
